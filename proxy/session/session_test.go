@@ -697,6 +697,82 @@ func (*failingWriteConn) Write([]byte) (int, error) {
 	return 0, io.ErrClosedPipe
 }
 
+type writeCountingConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes int
+}
+
+func (c *writeCountingConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *writeCountingConn) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writes
+}
+
+func TestOpenStreamWithDataCoalescesWrites(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	counting := &writeCountingConn{Conn: clientConn}
+	paddingFactory := newTestPaddingFactory("stop=0")
+
+	received := make(chan string, 2)
+	server := NewServerSession(serverConn, func(stream *Stream) {
+		defer stream.Close()
+		data := make([]byte, 5)
+		if _, err := io.ReadFull(stream, data); err != nil {
+			t.Errorf("server ReadFull: %v", err)
+			return
+		}
+		received <- string(data)
+		_ = stream.HandshakeSuccess()
+	}, paddingFactory)
+	go server.Run()
+	defer server.Close()
+
+	client := NewClientSession(counting, paddingFactory)
+	client.Run()
+	defer client.Close()
+
+	// First stream: cmdSettings + cmdSYN + cmdPSH("addr1") in a single write.
+	s1, err := client.OpenStreamWithData([]byte("addr1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := counting.count(); got != 1 {
+		t.Fatalf("writes after first OpenStreamWithData = %d, want 1", got)
+	}
+	if got := <-received; got != "addr1" {
+		t.Fatalf("server received %q, want addr1", got)
+	}
+	waitFor(t, time.Second, func() bool {
+		return client.peerVersion.Load() >= 2
+	})
+
+	writesBeforeSecond := counting.count()
+	// Reused session stream: cmdSYN + cmdPSH("addr2") in a single write.
+	s2, err := client.OpenStreamWithData([]byte("addr2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := counting.count() - writesBeforeSecond; got != 1 {
+		t.Fatalf("writes for reused OpenStreamWithData = %d, want 1", got)
+	}
+	if got := <-received; got != "addr2" {
+		t.Fatalf("server received %q, want addr2", got)
+	}
+	_ = s1.Close()
+	_ = s2.Close()
+}
+
 func mustEncodeTestFrame(t *testing.T, cmd byte, sid uint32, data []byte) []byte {
 	t.Helper()
 

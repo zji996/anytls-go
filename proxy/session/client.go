@@ -63,6 +63,14 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc,
 }
 
 func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
+	return c.createStream(ctx, nil)
+}
+
+func (c *Client) CreateStreamWithData(ctx context.Context, initialData []byte) (net.Conn, error) {
+	return c.createStream(ctx, initialData)
+}
+
+func (c *Client) createStream(ctx context.Context, initialData []byte) (net.Conn, error) {
 	var session *Session
 	var stream *Stream
 	var err error
@@ -87,7 +95,7 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 		if session == nil {
 			return nil, fmt.Errorf("failed to create session: %w", err)
 		}
-		stream, err = session.OpenStream()
+		stream, err = session.openStream(initialData)
 		if err == nil {
 			break
 		}

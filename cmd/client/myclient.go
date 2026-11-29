@@ -40,16 +40,12 @@ func NewMyClient(ctx context.Context, dialOut util.DialOutFunc, minIdleSession i
 }
 
 func (c *myClient) CreateProxy(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := c.sessionClient.CreateStream(ctx)
-	if err != nil {
+	addrBuf := buf.NewSize(M.SocksaddrSerializer.AddrPortLen(destination))
+	defer addrBuf.Release()
+	if err := M.SocksaddrSerializer.WriteAddrPort(addrBuf, destination); err != nil {
 		return nil, err
 	}
-	err = M.SocksaddrSerializer.WriteAddrPort(conn, destination)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
+	return c.sessionClient.CreateStreamWithData(ctx, addrBuf.Bytes())
 }
 
 func (c *myClient) Prewarm(ctx context.Context, count int) error {

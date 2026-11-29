@@ -148,8 +148,21 @@ func (s *Session) Close() error {
 
 // OpenStream is used to create a new stream for CLIENT
 func (s *Session) OpenStream() (*Stream, error) {
+	return s.openStream(nil)
+}
+
+// OpenStreamWithData creates a new stream and coalesces cmdSYN with an initial
+// cmdPSH payload (such as the target Socksaddr) into a single underlying write.
+func (s *Session) OpenStreamWithData(initialData []byte) (*Stream, error) {
+	return s.openStream(initialData)
+}
+
+func (s *Session) openStream(initialData []byte) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
+	}
+	if len(initialData) > maxFrameDataLen {
+		return nil, fmt.Errorf("frame data too large: %d", len(initialData))
 	}
 
 	sid := s.streamId.Add(1)
@@ -178,14 +191,23 @@ func (s *Session) OpenStream() (*Stream, error) {
 		s.synDoneLock.Unlock()
 	}
 
-	if _, err := s.writeControlFrame(newFrame(cmdSYN, sid)); err != nil {
+	var err error
+	if len(initialData) == 0 {
+		_, err = s.writeControlFrame(newFrame(cmdSYN, sid))
+		if err == nil {
+			s.connLock.Lock()
+			s.buffering = false // proxy Write its SocksAddr to flush the buffer
+			s.connLock.Unlock()
+		}
+	} else {
+		err = s.writeSynWithData(sid, initialData)
+	}
+	if err != nil {
 		s.streamLock.Lock()
 		delete(s.streams, sid)
 		s.streamLock.Unlock()
 		return nil, err
 	}
-
-	s.buffering = false // proxy Write it's SocksAddr to flush the buffer
 
 	select {
 	case <-s.die:
@@ -499,6 +521,22 @@ func (s *Session) writeEncodedPayloadFrame(data []byte) error {
 	return err
 }
 
+func (s *Session) writeSynWithData(sid uint32, data []byte) error {
+	totalLen := headerOverHeadSize + headerOverHeadSize + len(data)
+	buffer, pooled := borrowBuffer(totalLen)
+	encodeFrameInto(buffer[:headerOverHeadSize], cmdSYN, sid, nil)
+	encodeFrameInto(buffer[headerOverHeadSize:], cmdPSH, sid, data)
+	_, err := s.writeConnWithDeadlineAndFlush(buffer, time.Now().Add(time.Second*5), true)
+	if pooled {
+		_ = buf.Put(buffer)
+	}
+	if err != nil {
+		_ = s.Close()
+		return err
+	}
+	return nil
+}
+
 func (s *Session) writeControlFrame(frame frame) (int, error) {
 	dataLen := len(frame.data)
 	if dataLen > maxFrameDataLen {
@@ -523,8 +561,15 @@ func (s *Session) writeConn(b []byte) (n int, err error) {
 }
 
 func (s *Session) writeConnWithDeadline(b []byte, deadline time.Time) (n int, err error) {
+	return s.writeConnWithDeadlineAndFlush(b, deadline, false)
+}
+
+func (s *Session) writeConnWithDeadlineAndFlush(b []byte, deadline time.Time, flushBuffer bool) (n int, err error) {
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
+	if flushBuffer {
+		s.buffering = false
+	}
 	if !deadline.IsZero() {
 		if err = s.conn.SetWriteDeadline(deadline); err != nil {
 			return 0, err
