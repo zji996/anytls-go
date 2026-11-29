@@ -22,6 +22,9 @@ import (
 const initialConnectionTimeout = 10 * time.Second
 
 func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
+	rawConn := c
+	untrackConn := s.trackConn(rawConn)
+	defer untrackConn()
 	defer func() {
 		if r := recover(); r != nil {
 			logrus.Errorln("[BUG]", r, string(debug.Stack()))
@@ -62,7 +65,7 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		return
 	}
 
-	session := session.NewServerSession(c, func(stream *session.Stream) {
+	sess := session.NewServerSession(c, func(stream *session.Stream) {
 		defer func() {
 			if r := recover(); r != nil {
 				logrus.Errorln("[BUG]", r, string(debug.Stack()))
@@ -85,8 +88,10 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 			proxyOutboundTCP(ctx, stream, destination)
 		}
 	}, &padding.DefaultPaddingFactory)
-	session.Run()
-	session.Close()
+	untrackSess := s.trackSession(sess)
+	defer untrackSess()
+	sess.Run()
+	sess.Close()
 }
 
 func authenticateConnection(c net.Conn) (net.Conn, bool, bool, error) {

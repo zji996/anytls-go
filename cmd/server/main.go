@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -24,6 +23,16 @@ type serverConfig struct {
 	paddingScheme string
 	fallbackAddr  string
 	dedupBackend  string
+	drainTimeout  time.Duration
+	stopDrain     time.Duration
+}
+
+func envDurationOrDefault(key string, fallback time.Duration) (time.Duration, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	return time.ParseDuration(strings.TrimSpace(raw))
 }
 
 func envOrDefault(key, fallback string) string {
@@ -55,6 +64,14 @@ func loadPassword(password, passwordFile string) (string, error) {
 }
 
 func parseServerConfig(args []string) (serverConfig, error) {
+	defaultDrain, err := envDurationOrDefault("ANYTLS_DRAIN", 5*time.Minute)
+	if err != nil {
+		return serverConfig{}, fmt.Errorf("invalid ANYTLS_DRAIN: %w", err)
+	}
+	defaultStopDrain, err := envDurationOrDefault("ANYTLS_STOP_DRAIN", 5*time.Second)
+	if err != nil {
+		return serverConfig{}, fmt.Errorf("invalid ANYTLS_STOP_DRAIN: %w", err)
+	}
 	flags := flag.NewFlagSet("anytls-server", flag.ContinueOnError)
 	listen := flags.String("l", envOrDefault("ANYTLS_LISTEN", "0.0.0.0:8443"), "server listen port")
 	password := flags.String("p", "", "password (prefer -password-file for services)")
@@ -62,11 +79,16 @@ func parseServerConfig(args []string) (serverConfig, error) {
 	paddingScheme := flags.String("padding-scheme", os.Getenv("ANYTLS_PADDING_SCHEME"), "padding-scheme")
 	fallbackAddr := flags.String("fallback", envOrDefault("ANYTLS_FALLBACK", "127.0.0.1:80"), "fallback address for invalid connections")
 	dedupBackend := flags.String("dedup-backend", os.Getenv("ANYTLS_DEDUP_BACKEND"), "local decoder for "+dedupDestination+" streams, host:port or unix:/path")
+	drainTimeout := flags.Duration("drain", defaultDrain, "max duration to drain active streams after SIGUSR2 hot reload")
+	stopDrain := flags.Duration("stop-drain", defaultStopDrain, "max duration to drain active streams on SIGTERM/SIGINT")
 	if err := flags.Parse(args); err != nil {
 		return serverConfig{}, err
 	}
 	if flags.NArg() != 0 {
 		return serverConfig{}, fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
+	}
+	if *drainTimeout < 0 || *stopDrain < 0 {
+		return serverConfig{}, fmt.Errorf("drain durations must be non-negative")
 	}
 	resolvedPassword, err := loadPassword(*password, *passwordFile)
 	if err != nil {
@@ -78,6 +100,8 @@ func parseServerConfig(args []string) (serverConfig, error) {
 		paddingScheme: *paddingScheme,
 		fallbackAddr:  *fallbackAddr,
 		dedupBackend:  *dedupBackend,
+		drainTimeout:  *drainTimeout,
+		stopDrain:     *stopDrain,
 	}, nil
 }
 
@@ -116,9 +140,12 @@ func main() {
 		logrus.Infoln("[Server] Dedup backend", config.dedupBackend)
 	}
 
-	listener, err := net.Listen("tcp", config.listen)
+	listener, inherited, err := openListener(config.listen)
 	if err != nil {
 		logrus.Fatalln("listen server tcp:", err)
+	}
+	if inherited {
+		logrus.Infoln("[Server] Inherited TCP listener", listener.Addr())
 	}
 
 	tlsCert, err := util.GenerateKeyPair(time.Now, "")
@@ -132,11 +159,7 @@ func main() {
 	ctx := context.Background()
 	server := NewMyServer(tlsConfig, config.fallbackAddr, config.dedupBackend)
 
-	for {
-		c, err := listener.Accept()
-		if err != nil {
-			logrus.Fatalln("accept:", err)
-		}
-		go handleTcpConnection(ctx, c, server)
+	if err := serveWithSignals(ctx, listener, inherited, server, config.drainTimeout, config.stopDrain); err != nil {
+		logrus.Fatalln("serve:", err)
 	}
 }
