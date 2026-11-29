@@ -125,7 +125,13 @@ case "${1:-}" in
       *DropInPaths*) exit 0 ;;
       *MemoryMax*) echo 524288000 ;;
       *ControlGroup*) echo /mock ;;
-      *) echo 4242 ;;
+      *)
+        if [[ "$target" == "${ANYTLS_SERVICE_NAME:-}" && -f "${MOCK_SYSTEMCTL_MAINPID:-}" ]]; then
+          cat "$MOCK_SYSTEMCTL_MAINPID"
+        else
+          echo 4242
+        fi
+        ;;
     esac
     ;;
   enable) touch "$MOCK_SYSTEMCTL_ENABLED" ;;
@@ -139,7 +145,20 @@ case "${1:-}" in
       rm -f "$MOCK_DEDUP_FAIL_RELOAD_ONCE"
       exit 1
     fi
-    [[ -f "$MOCK_SYSTEMCTL_ACTIVE" ]]
+    if [[ "$target" == "${ANYTLS_SERVICE_NAME:-}" && -f "${MOCK_SYSTEMCTL_FAIL_RELOAD_ONCE:-}" ]]; then
+      rm -f "$MOCK_SYSTEMCTL_FAIL_RELOAD_ONCE"
+      exit 1
+    fi
+    [[ -f "$MOCK_SYSTEMCTL_ACTIVE" ]] || exit 1
+    if [[ "$target" == "${ANYTLS_SERVICE_NAME:-}" ]]; then
+      if [[ -f "${MOCK_SYSTEMCTL_NO_PID_CHANGE_ONCE:-}" ]]; then
+        rm -f "$MOCK_SYSTEMCTL_NO_PID_CHANGE_ONCE"
+        exit 0
+      fi
+      cur_pid=4242
+      [[ -f "${MOCK_SYSTEMCTL_MAINPID:-}" ]] && cur_pid="$(<"$MOCK_SYSTEMCTL_MAINPID")"
+      echo $((cur_pid + 1)) >"$MOCK_SYSTEMCTL_MAINPID"
+    fi
     ;;
   restart)
     if [[ "$target" == "${ANYTLS_DEDUP_SERVICE_NAME:-anytls-dedup}" && -f "${MOCK_DEDUP_FAIL_RESTART_ONCE:-}" ]]; then
@@ -246,6 +265,10 @@ export REAL_GIT="$real_git"
 export MOCK_SYSTEMCTL_LOG="$test_root/systemctl.log"
 export MOCK_SYSTEMCTL_FAIL_RESTART="$test_root/fail-restart"
 export MOCK_SYSTEMCTL_FAIL_RESTART_ONCE="$test_root/fail-restart-once"
+export MOCK_SYSTEMCTL_FAIL_RELOAD_ONCE="$test_root/fail-reload-once"
+export MOCK_SYSTEMCTL_NO_PID_CHANGE_ONCE="$test_root/no-pid-change-once"
+export MOCK_SYSTEMCTL_MAINPID="$test_root/systemctl.mainpid"
+echo 4242 >"$MOCK_SYSTEMCTL_MAINPID"
 export MOCK_SYSTEMCTL_ACTIVE="$test_root/systemctl.active"
 export MOCK_SYSTEMCTL_ENABLED="$test_root/systemctl.enabled"
 export MOCK_INSTALL_FAIL_MATCH_FILE="$test_root/install-fail-match"
@@ -297,6 +320,9 @@ if grep -Fq 'secret /@value' "$ANYTLS_ENV_FILE"; then exit 1; fi
 if grep -Fq 'secret /@value' "$ANYTLS_SYSTEMD_UNIT"; then exit 1; fi
 grep -Fq "EnvironmentFile=$ANYTLS_ENV_FILE" "$ANYTLS_SYSTEMD_UNIT"
 grep -Fq "ExecStart=$ANYTLS_BIN_PATH" "$ANYTLS_SYSTEMD_UNIT"
+grep -Fxq 'Type=notify' "$ANYTLS_SYSTEMD_UNIT"
+grep -Fxq 'NotifyAccess=all' "$ANYTLS_SYSTEMD_UNIT"
+grep -Fxq 'ExecReload=/bin/kill -USR2 $MAINPID' "$ANYTLS_SYSTEMD_UNIT"
 grep -Fq 'User=root' "$ANYTLS_SYSTEMD_UNIT"
 grep -Fq '127.0.0.1:8443' "$MOCK_PROBE_LOG"
 
@@ -310,7 +336,15 @@ grep -Fq 'anytls-test unchanged; not restarted' "$test_root/unchanged.log"
 [[ "$(grep -c '^restart anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)" == "$main_restarts" ]]
 cmp -s "$old_binary" "$ANYTLS_BIN_PATH"
 
-"$installer" install --non-interactive --no-firewall --binary "$new_binary" >/dev/null
+# Binary-only upgrade uses zero-downtime reload (SIGUSR2) instead of restart.
+main_restarts="$(grep -c '^restart anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)"
+main_reloads="$(grep -c '^reload anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)"
+pid_before_reload="$(<"$MOCK_SYSTEMCTL_MAINPID")"
+"$installer" install --non-interactive --no-firewall --binary "$new_binary" >"$test_root/hot-reload.log"
+grep -Fq 'hot-reloading without dropping active connections' "$test_root/hot-reload.log"
+[[ "$(grep -c '^restart anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)" == "$main_restarts" ]]
+[[ "$(grep -c '^reload anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)" -eq $((main_reloads + 1)) ]]
+[[ "$(<"$MOCK_SYSTEMCTL_MAINPID")" -gt "$pid_before_reload" ]]
 cmp -s "$new_binary" "$ANYTLS_BIN_PATH"
 [[ "$(<"$ANYTLS_PASSWORD_FILE")" == 'secret /@value' ]]
 grep -Fq "ANYTLS_LISTEN='0.0.0.0:8443'" "$ANYTLS_ENV_FILE"
@@ -341,12 +375,30 @@ rm -f "$MOCK_CP_FAIL"
 cmp -s "$old_binary" "$ANYTLS_BIN_PATH"
 [[ "$(grep -c '^restart ' "$MOCK_SYSTEMCTL_LOG")" == "$restart_count" ]]
 
+# Failed hot-reload (either reload command error or successor never taking MainPID)
+# must roll back files without disrupting the still-running process with a restart.
+main_restarts_before="$(grep -c '^restart anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)"
+for reload_fail in "$MOCK_SYSTEMCTL_FAIL_RELOAD_ONCE" "$MOCK_SYSTEMCTL_NO_PID_CHANGE_ONCE"; do
+  touch "$reload_fail"
+  if "$installer" install --non-interactive --no-firewall --binary "$new_binary" >/dev/null 2>&1; then
+    echo "expected failed hot reload ($reload_fail) to fail installation" >&2
+    exit 1
+  fi
+  rm -f "$reload_fail"
+  cmp -s "$old_binary" "$ANYTLS_BIN_PATH"
+  [[ -f "$MOCK_SYSTEMCTL_ACTIVE" ]]
+  [[ -f "$ANYTLS_CONFIG_DIR/user.managed" ]]
+  [[ "$(grep -c '^restart anytls-test$' "$MOCK_SYSTEMCTL_LOG" || true)" == "$main_restarts_before" ]]
+done
+
+# Environment change requires full restart; verify rollback on failed restart.
 touch "$MOCK_SYSTEMCTL_FAIL_RESTART_ONCE"
-if "$installer" install --non-interactive --no-firewall --binary "$new_binary" >/dev/null 2>&1; then
+if "$installer" install --non-interactive --no-firewall --fallback '127.0.0.1:8080' --binary "$new_binary" >/dev/null 2>&1; then
   echo "expected failed restart to fail installation" >&2
   exit 1
 fi
 cmp -s "$old_binary" "$ANYTLS_BIN_PATH"
+grep -Eq "^ANYTLS_FALLBACK=('')?$" "$ANYTLS_ENV_FILE"
 [[ -f "$MOCK_SYSTEMCTL_ACTIVE" ]]
 [[ -f "$ANYTLS_CONFIG_DIR/user.managed" ]]
 

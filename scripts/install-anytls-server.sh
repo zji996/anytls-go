@@ -515,13 +515,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
 User=$service_user
 Group=$service_group
 EnvironmentFile=$env_file
 ExecStart=$bin_path
+ExecReload=/bin/kill -USR2 \$MAINPID
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=15
 LimitNOFILE=1048576
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -666,9 +669,17 @@ rollback_install() {
   else
     systemctl disable "$service_name" >/dev/null 2>&1 || true
   fi
-  if [[ "$service_was_active" -eq 1 && "${main_restarted:-1}" -eq 0 ]]; then
-    # Never restarted: it still runs the files just restored.
+  if [[ "$service_was_active" -eq 1 && "${main_restarted:-1}" -eq 0 && "${main_reloaded:-0}" -eq 0 ]]; then
+    # Never restarted or reloaded: it still runs the files just restored.
     wait_for_service_stable || rollback_failed=1
+  elif [[ "$service_was_active" -eq 1 && "${main_reloaded:-0}" -eq 1 && "${main_restarted:-0}" -eq 0 ]]; then
+    local rollback_pid
+    rollback_pid="$(systemctl show --property MainPID --value "$service_name" 2>/dev/null || true)"
+    if ! { systemctl reload "$service_name" >/dev/null 2>&1 && wait_for_service_pid_change "$service_name" "$rollback_pid" && wait_for_service_stable; }; then
+      if ! systemctl restart "$service_name" >/dev/null 2>&1 || ! wait_for_service_stable; then
+        rollback_failed=1
+      fi
+    fi
   elif [[ "$service_was_active" -eq 1 ]]; then
     if ! systemctl restart "$service_name" >/dev/null 2>&1 || ! wait_for_service_stable; then
       rollback_failed=1
@@ -688,6 +699,24 @@ rollback_install() {
     return 1
   fi
   echo "previous installation restored" >&2
+}
+
+wait_for_service_pid_change() {
+  local target_service="${1:-$service_name}"
+  local previous_pid="${2:-}"
+  local current_pid
+  for _ in {1..40}; do
+    if systemctl is-active "$target_service" >/dev/null 2>&1; then
+      current_pid="$(systemctl show --property MainPID --value "$target_service" 2>/dev/null || true)"
+      if [[ "$current_pid" =~ ^[1-9][0-9]*$ && "$current_pid" != "$previous_pid" ]]; then
+        return 0
+      fi
+    fi
+    sleep 0.25
+  done
+  systemctl --no-pager --full status "$target_service" >&2 || true
+  journalctl -u "$target_service" -n 30 --no-pager >&2 2>/dev/null || true
+  return 1
 }
 
 wait_for_service_stable() {
@@ -766,10 +795,26 @@ main_service_unchanged() {
     same_file "$stage_dir/${service_name}.service" "$systemd_unit"
 }
 
+# main_can_hot_reload reports whether only files read by a freshly exec'd
+# successor changed (binary, password, padding scheme), so SIGUSR2 FD handoff
+# can upgrade anytls-server without dropping active connections.
+main_can_hot_reload() {
+  local stage_dir="$1"
+  [[ "$service_was_active" -eq 1 ]] &&
+    same_file "$stage_dir/server.env" "$env_file" &&
+    same_file "$stage_dir/${service_name}.service" "$systemd_unit"
+}
+
 apply_staged_install() {
-  local stage_dir="$1" main_needs_restart=1
+  local stage_dir="$1" main_needs_restart=1 main_hot_reload=0 old_main_pid=""
   main_restarted=0
-  main_service_unchanged "$stage_dir" && main_needs_restart=0
+  main_reloaded=0
+  if main_service_unchanged "$stage_dir"; then
+    main_needs_restart=0
+  elif main_can_hot_reload "$stage_dir"; then
+    main_hot_reload=1
+    old_main_pid="$(systemctl show --property MainPID --value "$service_name" 2>/dev/null || true)"
+  fi
   install -d -o root -g "$service_group" -m 0750 "$config_dir" || return 1
   install -d -m 0755 "$(dirname "$probe_path")" || return 1
   atomic_install "$stage_dir/anytls-server" "$bin_path" root root 0755 || return 1
@@ -792,6 +837,14 @@ apply_staged_install() {
   systemctl daemon-reload && systemctl enable "$service_name" || return 1
   if [[ "$main_needs_restart" -eq 0 ]]; then
     echo "$service_name unchanged; not restarted"
+    wait_for_service_stable || return 1
+    return 0
+  fi
+  if [[ "$main_hot_reload" -eq 1 ]]; then
+    echo "$service_name hot-reloading without dropping active connections..."
+    systemctl reload "$service_name" &&
+      wait_for_service_pid_change "$service_name" "$old_main_pid" || return 1
+    main_reloaded=1
     wait_for_service_stable || return 1
     return 0
   fi
