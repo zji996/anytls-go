@@ -863,6 +863,111 @@ func TestSessionRecvLoopWithReadWaiterCopy(t *testing.T) {
 	}
 }
 
+func TestSessionDrainClosesIdleImmediately(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	paddingFactory := newTestPaddingFactory("stop=0")
+	serverDone := make(chan struct{})
+	server := NewServerSession(serverConn, func(stream *Stream) { stream.Close() }, paddingFactory)
+	go func() {
+		server.Run()
+		close(serverDone)
+	}()
+
+	server.Drain()
+	select {
+	case <-serverDone:
+	case <-time.After(time.Second):
+		t.Fatal("idle session did not close on Drain")
+	}
+	if !server.IsClosed() {
+		t.Fatal("idle session still open after Drain")
+	}
+}
+
+func TestSessionDrainFinishesActiveStreamAndRefusesNew(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	paddingFactory := newTestPaddingFactory("stop=0")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	serverErr := make(chan error, 1)
+
+	server := NewServerSession(serverConn, func(stream *Stream) {
+		defer stream.Close()
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(stream, buf); err != nil {
+			serverErr <- err
+			return
+		}
+		_ = stream.HandshakeSuccess()
+		close(started)
+		<-release
+		_, err := stream.Write([]byte("done"))
+		serverErr <- err
+	}, paddingFactory)
+	go func() {
+		server.Run()
+		close(serverDone)
+	}()
+
+	client := NewClientSession(clientConn, paddingFactory)
+	client.Run()
+	defer client.Close()
+
+	active, err := client.OpenStreamWithData([]byte("ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	waitFor(t, time.Second, func() bool {
+		return client.peerVersion.Load() >= 2
+	})
+
+	// Start draining while the active stream is in flight.
+	server.Drain()
+	if server.IsClosed() {
+		t.Fatal("draining session closed while an active stream was running")
+	}
+
+	// A new stream opened on the draining session must be refused without
+	// disrupting the active stream.
+	rejected, err := client.OpenStreamWithData([]byte("more"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	if _, err := rejected.Read(one[:]); err == nil || !strings.Contains(err.Error(), "server draining") {
+		t.Fatalf("rejected stream Read error = %v, want server draining", err)
+	}
+
+	// Let the active stream finish; it must deliver its full response and then
+	// close the draining session automatically.
+	close(release)
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(active, reply); err != nil {
+		t.Fatalf("active stream interrupted by drain: %v", err)
+	}
+	if string(reply) != "done" {
+		t.Fatalf("active stream reply = %q, want done", reply)
+	}
+	_ = active.Close()
+
+	select {
+	case <-serverDone:
+	case <-time.After(time.Second):
+		t.Fatal("draining session did not close after active stream completed")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mustEncodeTestFrame(t *testing.T, cmd byte, sid uint32, data []byte) []byte {
 	t.Helper()
 

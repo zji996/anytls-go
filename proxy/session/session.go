@@ -61,7 +61,9 @@ type Session struct {
 	pktCounter  atomic.Uint32
 
 	// server
-	onNewStream func(stream *Stream)
+	onNewStream    func(stream *Stream)
+	draining       atomic.Bool
+	activeHandlers atomic.Int32
 }
 
 func NewClientSession(conn net.Conn, _padding *atomic.TypedValue[*padding.PaddingFactory]) *Session {
@@ -119,6 +121,23 @@ func (s *Session) IsClosed() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// Drain marks the session as draining: idle sessions close immediately, active
+// streams finish normally and close the session once the last stream completes,
+// and new streams are refused.
+func (s *Session) Drain() {
+	s.draining.Store(true)
+	s.closeIfDrained()
+}
+
+func (s *Session) closeIfDrained() {
+	s.streamLock.Lock()
+	drained := len(s.streams) == 0 && s.activeHandlers.Load() == 0
+	s.streamLock.Unlock()
+	if drained {
+		_ = s.Close()
 	}
 }
 
@@ -284,10 +303,32 @@ func (s *Session) recvLoop() error {
 					return nil
 				}
 				s.streamLock.Lock()
+				if s.draining.Load() {
+					empty := len(s.streams) == 0 && s.activeHandlers.Load() == 0
+					s.streamLock.Unlock()
+					if empty {
+						_ = s.Close()
+						return nil
+					}
+					if s.peerVersion.Load() >= 2 {
+						f := newFrame(cmdSYNACK, sid)
+						f.data = []byte("server draining")
+						_, _ = s.writeControlFrame(f)
+					} else {
+						_, _ = s.writeControlFrame(newFrame(cmdFIN, sid))
+					}
+					continue
+				}
 				if _, ok := s.streams[sid]; !ok {
 					stream := newStream(sid, s)
 					s.streams[sid] = stream
+					s.activeHandlers.Add(1)
 					go func() {
+						defer func() {
+							if s.activeHandlers.Add(-1) == 0 && s.draining.Load() {
+								s.closeIfDrained()
+							}
+						}()
 						if s.onNewStream != nil {
 							s.onNewStream(stream)
 						} else {
@@ -325,6 +366,9 @@ func (s *Session) recvLoop() error {
 				s.streamLock.Unlock()
 				if ok {
 					stream.closeRemotely()
+				}
+				if s.draining.Load() {
+					s.closeIfDrained()
 				}
 				//logrus.Debugln("stream fin", sid, s.streams)
 			case cmdWaste:
@@ -495,6 +539,9 @@ func (s *Session) streamClosed(sid uint32) error {
 	s.streamLock.Lock()
 	delete(s.streams, sid)
 	s.streamLock.Unlock()
+	if s.draining.Load() {
+		s.closeIfDrained()
+	}
 	return err
 }
 
