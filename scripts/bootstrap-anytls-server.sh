@@ -276,7 +276,9 @@ bootstrap_main() {
   fi
 
   validate_install_dir
-  install_packages
+  if ! verify_bootstrap_dependencies >/dev/null 2>&1; then
+    install_packages
+  fi
   validate_inputs
 
   # The menu passes its subshell-local array to a fresh Bash as positional args.

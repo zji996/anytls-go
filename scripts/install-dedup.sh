@@ -18,6 +18,8 @@ dedup_enabled=1
 dedup_user_created=0
 dedup_was_active=0
 dedup_was_enabled=0
+dedup_restarted=0
+dedup_reloaded=0
 
 dedup_option() {
   if [[ -n "$dedup_requested" && "$dedup_requested" != "$1" ]]; then
@@ -262,6 +264,8 @@ EOF
 dedup_backup() {
   dedup_was_active=0
   dedup_was_enabled=0
+  dedup_restarted=0
+  dedup_reloaded=0
   systemctl is-active "$dedup_service_name" >/dev/null 2>&1 && dedup_was_active=1
   systemctl is-enabled "$dedup_service_name" >/dev/null 2>&1 && dedup_was_enabled=1
   backup_path "$dedup_bin" dedup_binary &&
@@ -325,9 +329,32 @@ dedup_check_local() {
   dedup_local_request "$dedup_runtime/back.sock" /health
 }
 
-dedup_apply() {
+# dedup_runtime_env_unchanged compares the env settings that require a process
+# restart; ANYTLS_DEDUP_DOMAINS is metadata mirrored from dedup-domains, which
+# the decoder reloads via SIGHUP.
+dedup_runtime_env_unchanged() {
+  [[ -f "$1" && -f "$2" ]] &&
+    cmp -s <(grep -v '^ANYTLS_DEDUP_DOMAINS=' "$1") <(grep -v '^ANYTLS_DEDUP_DOMAINS=' "$2")
+}
+
+dedup_core_unchanged() {
   local stage_dir="$1"
+  [[ "$dedup_was_active" == 1 ]] &&
+    same_file "$stage_dir/anytls-dedup" "$dedup_bin" &&
+    dedup_runtime_env_unchanged "$stage_dir/dedup.env" "$dedup_config" &&
+    same_file "$stage_dir/$dedup_service_name.service" "$dedup_unit"
+}
+
+dedup_apply() {
+  local stage_dir="$1" core_unchanged=0 domains_unchanged=0
+  dedup_restarted=0
+  dedup_reloaded=0
   [[ "$dedup_enabled" == 1 ]] || return 0
+  dedup_core_unchanged "$stage_dir" && core_unchanged=1
+  if same_file "$stage_dir/dedup-domains" "$dedup_domains_file" &&
+     same_file "$stage_dir/dedup.env" "$dedup_config"; then
+    domains_unchanged=1
+  fi
   atomic_install "$stage_dir/anytls-dedup" "$dedup_bin" root root 0755 &&
     atomic_install "$stage_dir/dedup.env" "$dedup_config" root "$service_group" 0640 &&
     atomic_install "$stage_dir/dedup-domains" "$dedup_domains_file" root "$service_group" 0640 &&
@@ -335,7 +362,17 @@ dedup_apply() {
   if [[ "$dedup_user_created" == 1 ]]; then
     install -m 0600 /dev/null "$config_dir/dedup-user.managed" || return 1
   fi
-  systemctl daemon-reload && systemctl enable "$dedup_service_name" && systemctl restart "$dedup_service_name" || return 1
+  systemctl daemon-reload && systemctl enable "$dedup_service_name" || return 1
+  if [[ "$core_unchanged" == 1 && "$domains_unchanged" == 1 ]]; then
+    echo "$dedup_service_name unchanged; not restarted"
+  elif [[ "$core_unchanged" == 1 ]]; then
+    echo "$dedup_service_name domains changed; reloading without restart"
+    dedup_reloaded=1
+    systemctl reload "$dedup_service_name" || return 1
+  else
+    dedup_restarted=1
+    systemctl restart "$dedup_service_name" || return 1
+  fi
   wait_for_service_stable "$dedup_service_name" || return 1
   dedup_check_local >/dev/null
 }
@@ -343,6 +380,7 @@ dedup_apply() {
 dedup_finish_apply() {
   [[ "$dedup_enabled" == 0 ]] || return 0
   if [[ -f "$dedup_unit" ]]; then
+    dedup_restarted=1
     systemctl stop "$dedup_service_name" && systemctl disable "$dedup_service_name" || return 1
   fi
 }
@@ -361,7 +399,7 @@ dedup_probe() {
 
 dedup_restore_files() {
   local failed=0
-  if [[ -f "$dedup_unit" ]]; then
+  if [[ -f "$dedup_unit" ]] && { [[ "$dedup_was_active" != 1 ]] || [[ "$dedup_restarted" == 1 ]]; }; then
     systemctl stop "$dedup_service_name" >/dev/null 2>&1 || failed=1
     systemctl disable "$dedup_service_name" >/dev/null 2>&1 || failed=1
   fi
@@ -380,7 +418,12 @@ dedup_restore_state() {
   elif [[ -f "$dedup_unit" ]]; then
     systemctl disable "$dedup_service_name" >/dev/null 2>&1 || failed=1
   fi
-  if [[ "$dedup_was_active" == 1 ]]; then
+  if [[ "$dedup_was_active" == 1 && "$dedup_restarted" == 0 ]]; then
+    if [[ "$dedup_reloaded" == 1 ]]; then
+      systemctl reload "$dedup_service_name" >/dev/null 2>&1 || failed=1
+    fi
+    wait_for_service_stable "$dedup_service_name" || failed=1
+  elif [[ "$dedup_was_active" == 1 ]]; then
     systemctl restart "$dedup_service_name" >/dev/null 2>&1 && wait_for_service_stable "$dedup_service_name" || failed=1
   fi
   dedup_remove_created_user || failed=1

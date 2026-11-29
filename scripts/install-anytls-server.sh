@@ -767,9 +767,9 @@ main_service_unchanged() {
 }
 
 apply_staged_install() {
-  local stage_dir="$1"
-  main_restarted=1
-  main_service_unchanged "$stage_dir" && main_restarted=0
+  local stage_dir="$1" main_needs_restart=1
+  main_restarted=0
+  main_service_unchanged "$stage_dir" && main_needs_restart=0
   install -d -o root -g "$service_group" -m 0750 "$config_dir" || return 1
   install -d -m 0755 "$(dirname "$probe_path")" || return 1
   atomic_install "$stage_dir/anytls-server" "$bin_path" root root 0755 || return 1
@@ -790,11 +790,12 @@ apply_staged_install() {
 
   dedup_apply "$stage_dir" || return 1
   systemctl daemon-reload && systemctl enable "$service_name" || return 1
-  if [[ "$main_restarted" -eq 0 ]]; then
+  if [[ "$main_needs_restart" -eq 0 ]]; then
     echo "$service_name unchanged; not restarted"
     wait_for_service_stable || return 1
     return 0
   fi
+  main_restarted=1
   systemctl restart "$service_name" && wait_for_service_stable || return 1
 }
 
@@ -1246,8 +1247,13 @@ do_update() {
   worktree_dir="$(mktemp -d)" || return 1
   rmdir "$worktree_dir" || return 1
   git -C "$repo_root" worktree add --detach "$worktree_dir" "$target_commit" || return 1
-  ANYTLS_UPDATE_REPO_ROOT="$repo_root" ANYTLS_UPDATE_COMMIT="$target_commit" ANYTLS_DEPLOYMENT_LOCK_HELD=1 \
-    bash "$worktree_dir/scripts/install-anytls-server.sh" update "${original_options[@]}" || update_status=$?
+  (
+    trap 'git -C "$repo_root" worktree remove --force "$worktree_dir" >/dev/null 2>&1 || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ANYTLS_UPDATE_REPO_ROOT="$repo_root" ANYTLS_UPDATE_COMMIT="$target_commit" ANYTLS_DEPLOYMENT_LOCK_HELD=1 \
+      bash "$worktree_dir/scripts/install-anytls-server.sh" update "${original_options[@]}"
+  ) || update_status=$?
   git -C "$repo_root" worktree remove --force "$worktree_dir" >/dev/null 2>&1 || true
   return "$update_status"
 }

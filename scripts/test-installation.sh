@@ -134,6 +134,13 @@ case "${1:-}" in
     [[ "$*" == *"--now"* ]] && rm -f "$MOCK_SYSTEMCTL_ACTIVE"
     exit 0
     ;;
+  reload)
+    if [[ "$target" == "${ANYTLS_DEDUP_SERVICE_NAME:-anytls-dedup}" && -f "${MOCK_DEDUP_FAIL_RELOAD_ONCE:-}" ]]; then
+      rm -f "$MOCK_DEDUP_FAIL_RELOAD_ONCE"
+      exit 1
+    fi
+    [[ -f "$MOCK_SYSTEMCTL_ACTIVE" ]]
+    ;;
   restart)
     if [[ "$target" == "${ANYTLS_DEDUP_SERVICE_NAME:-anytls-dedup}" && -f "${MOCK_DEDUP_FAIL_RESTART_ONCE:-}" ]]; then
       rm -f "$MOCK_DEDUP_FAIL_RESTART_ONCE"
@@ -423,6 +430,7 @@ export MOCK_DEDUP_HEALTH_FAIL="$test_root/dedup-health-fail"
 export MOCK_DEDUP_PROBE_FAIL="$test_root/dedup-probe-fail"
 export MOCK_DEDUP_EPOCH_MISMATCH="$test_root/dedup-epoch-mismatch"
 export MOCK_DEDUP_FAIL_RESTART_ONCE="$test_root/dedup-restart-fail-once"
+export MOCK_DEDUP_FAIL_RELOAD_ONCE="$test_root/dedup-reload-fail-once"
 export MOCK_DEDUP_FAIL_STOP_ONCE="$test_root/dedup-stop-fail-once"
 dedup_args=(install --non-interactive --no-firewall --password decoder-secret --server-name 127.0.0.1 --fallback '')
 "$installer" "${dedup_args[@]}" >"$test_root/dedup-install.log" 2>&1
@@ -489,7 +497,23 @@ expect_decoder_failure() {
 }
 expect_decoder_failure --with-dedup --without-dedup
 expect_decoder_failure --binary "$old_binary"
-for injected in "$MOCK_DEDUP_FAIL_RESTART_ONCE" "$MOCK_DEDUP_HEALTH_FAIL" "$MOCK_DEDUP_PROBE_FAIL" "$MOCK_DEDUP_EPOCH_MISMATCH" "$MOCK_CP_FAIL"; do
+# Re-running with nothing changed must keep the decoder running without restart
+# so its in-memory LRU cache is preserved.
+dedup_restarts="$(grep -c "^restart $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)"
+"$installer" "${dedup_args[@]}" >"$test_root/dedup-unchanged.log"
+grep -Fq "$ANYTLS_DEDUP_SERVICE_NAME unchanged; not restarted" "$test_root/dedup-unchanged.log"
+[[ "$(grep -c "^restart $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)" == "$dedup_restarts" ]]
+# A failed decoder restart when the decoder actually changes must roll back
+# cleanly without needlessly restarting the untouched main AnyTLS service.
+cp "$ANYTLS_DEDUP_SYSTEMD_UNIT" "$test_root/dedup.unit.orig"
+printf '# drift\n' >>"$ANYTLS_DEDUP_SYSTEMD_UNIT"
+main_restarts_before="$(grep -c "^restart $ANYTLS_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)"
+touch "$MOCK_DEDUP_FAIL_RESTART_ONCE"
+expect_decoder_failure
+rm -f "$MOCK_DEDUP_FAIL_RESTART_ONCE"
+[[ "$(grep -c "^restart $ANYTLS_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)" == "$main_restarts_before" ]]
+cp "$test_root/dedup.unit.orig" "$ANYTLS_DEDUP_SYSTEMD_UNIT"
+for injected in "$MOCK_DEDUP_HEALTH_FAIL" "$MOCK_DEDUP_PROBE_FAIL" "$MOCK_DEDUP_EPOCH_MISMATCH" "$MOCK_CP_FAIL"; do
   touch "$injected"
   expect_decoder_failure
   rm -f "$injected"
@@ -563,14 +587,25 @@ fi
 cmp -s "$ANYTLS_CONFIG_DIR/dedup-domains" "$test_root/domains-before.sha"
 grep -q '^ANYTLS_DEDUP_MAX_BODY_MIB=32$' "$ANYTLS_CONFIG_DIR/dedup.env"
 # A failed deployment restores the list file along with the rest.
+# Changing only dedup-domains triggers SIGHUP reload instead of a cache-clearing restart.
 printf '%s\n' rollback.test >"$ANYTLS_CONFIG_DIR/dedup-domains"
 cp "$ANYTLS_CONFIG_DIR/dedup-domains" "$test_root/domains-rollback.sha"
-for injected in "$MOCK_DEDUP_FAIL_RESTART_ONCE" "$MOCK_DEDUP_HEALTH_FAIL"; do
+for injected in "$MOCK_DEDUP_FAIL_RELOAD_ONCE" "$MOCK_DEDUP_HEALTH_FAIL"; do
   touch "$injected"
   expect_decoder_failure
   cmp -s "$ANYTLS_CONFIG_DIR/dedup-domains" "$test_root/domains-rollback.sha"
   rm -f "$injected"
 done
+# Verify domains-only update uses reload without restarting the decoder.
+printf '%s\n' chatgpt.com api.example.test api.deepseek.com api.reload.test >"$ANYTLS_CONFIG_DIR/dedup-domains"
+dedup_restarts="$(grep -c "^restart $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)"
+dedup_reloads="$(grep -c "^reload $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)"
+"$installer" "${dedup_args[@]}" >"$test_root/dedup-domains-reload.log"
+grep -Fq 'reloading without restart' "$test_root/dedup-domains-reload.log"
+[[ "$(grep -c "^restart $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)" == "$dedup_restarts" ]]
+[[ "$(grep -c "^reload $ANYTLS_DEDUP_SERVICE_NAME$" "$MOCK_SYSTEMCTL_LOG" || true)" -eq $((dedup_reloads + 1)) ]]
+printf '%s\n' chatgpt.com api.example.test api.deepseek.com >"$ANYTLS_CONFIG_DIR/dedup-domains"
+"$installer" "${dedup_args[@]}" >/dev/null
 # A path that is not a plain file is refused instead of replaced.
 rm -f "$ANYTLS_CONFIG_DIR/dedup-domains"
 mkdir -p "$ANYTLS_CONFIG_DIR/dedup-domains"
@@ -856,7 +891,8 @@ for menu_action in default menu; do
       set --
       [[ "$menu_action" == default ]] || set -- menu
       source "$bootstrap_script"
-      install_packages() { :; }
+      verify_bootstrap_dependencies() { return 0; }
+      install_packages() { echo "unexpected package install when dependencies exist" >&2; exit 1; }
       ensure_go() { echo "menu unexpectedly installed Go" >&2; exit 1; }
       bootstrap_menu() { echo downloaded-menu; }
       bootstrap_main
