@@ -79,7 +79,7 @@ func handleTcpConnection(ctx context.Context, c net.Conn, s *myServer) {
 		switch {
 		case strings.EqualFold(destination.Fqdn, dedupDestination):
 			proxyOutboundDedup(ctx, stream, s.dedupBackend)
-		case strings.Contains(destination.String(), "udp-over-tcp.arpa"):
+		case strings.Contains(destination.Fqdn, "udp-over-tcp.arpa"):
 			proxyOutboundUoT(ctx, stream, destination)
 		default:
 			proxyOutboundTCP(ctx, stream, destination)

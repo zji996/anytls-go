@@ -25,6 +25,7 @@ func proxyOutboundTCP(ctx context.Context, conn net.Conn, destination M.Socksadd
 
 	err = N.ReportHandshakeSuccess(conn)
 	if err != nil {
+		_ = c.Close()
 		return err
 	}
 
@@ -76,6 +77,7 @@ func proxyOutboundUoT(ctx context.Context, conn net.Conn, destination M.Socksadd
 
 	err = N.ReportHandshakeSuccess(conn)
 	if err != nil {
+		_ = c.Close()
 		return err
 	}
 
