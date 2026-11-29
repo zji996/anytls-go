@@ -1,25 +1,20 @@
 package util
 
 import (
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
 func NewDeadlineWatcher(ddl time.Duration, timeOut func()) (done func()) {
-	t := time.NewTimer(ddl)
-	closeCh := make(chan struct{})
-	go func() {
-		defer t.Stop()
-		select {
-		case <-closeCh:
-		case <-t.C:
+	var stopped atomic.Bool
+	t := time.AfterFunc(ddl, func() {
+		if stopped.CompareAndSwap(false, true) {
 			timeOut()
 		}
-	}()
-	var once sync.Once
+	})
 	return func() {
-		once.Do(func() {
-			close(closeCh)
-		})
+		if stopped.CompareAndSwap(false, true) {
+			t.Stop()
+		}
 	}
 }

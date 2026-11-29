@@ -37,6 +37,7 @@ type Client struct {
 	padding *atomic.TypedValue[*padding.PaddingFactory]
 
 	idleSessionTimeout time.Duration
+	idlePingTimeout    time.Duration
 	minIdleSession     int
 }
 
@@ -62,34 +63,41 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc,
 }
 
 func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
-	select {
-	case <-c.die.Done():
-		return nil, io.ErrClosedPipe
-	default:
-	}
-
 	var session *Session
 	var stream *Stream
 	var err error
 
-	session = c.getIdleSession()
-	if session == nil {
-		session, err = c.createSession(ctx)
-		if session != nil && clientDebugSessionPool {
-			logrus.Infoln("create session:", session.seq)
+	for {
+		select {
+		case <-c.die.Done():
+			return nil, io.ErrClosedPipe
+		default:
 		}
-	} else {
-		if clientDebugSessionPool {
+
+		session = c.getIdleSession()
+		reused := session != nil
+		if !reused {
+			session, err = c.createSession(ctx)
+			if session != nil && clientDebugSessionPool {
+				logrus.Infoln("create session:", session.seq)
+			}
+		} else if clientDebugSessionPool {
 			logrus.Infoln("get session:", session.seq)
 		}
-	}
-	if session == nil {
-		return nil, fmt.Errorf("failed to create session: %w", err)
-	}
-	stream, err = session.OpenStream()
-	if err != nil {
+		if session == nil {
+			return nil, fmt.Errorf("failed to create session: %w", err)
+		}
+		stream, err = session.OpenStream()
+		if err == nil {
+			break
+		}
 		session.Close()
-		return nil, fmt.Errorf("failed to create stream: %w", err)
+		if !reused {
+			return nil, fmt.Errorf("failed to create stream: %w", err)
+		}
+		if clientDebugSessionPool {
+			logrus.Infoln("discard stale idle session:", session.seq, err)
+		}
 	}
 
 	if clientDebugSessionPool {
@@ -261,6 +269,7 @@ func (c *Client) idleCleanup() {
 
 func (c *Client) idleCleanupExpTime(expTime time.Time) {
 	var sessionToClose []*Session
+	var sessionToPing []*Session
 
 	c.idleSessionLock.Lock()
 	expired := make([]*Session, 0, len(c.idleSessions))
@@ -280,6 +289,11 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 		sessionToClose = append(sessionToClose, session)
 		c.removeIdleSessionLocked(session.idleIndex)
 	}
+	for _, session := range expired[closeCount:] {
+		if session.canPing() {
+			sessionToPing = append(sessionToPing, session)
+		}
+	}
 	c.idleSessionLock.Unlock()
 
 	for _, session := range sessionToClose {
@@ -288,6 +302,27 @@ func (c *Client) idleCleanupExpTime(expTime time.Time) {
 		}
 		session.Close()
 	}
+	for _, session := range sessionToPing {
+		go c.probeIdleSession(session)
+	}
+}
+
+func (c *Client) probeIdleSession(session *Session) {
+	timeout := c.idlePingTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	if err := session.Ping(timeout); err != nil {
+		if clientDebugSessionPool {
+			logrus.Infoln("idle ping failed, closed session:", session.seq, err)
+		}
+		return
+	}
+	c.idleSessionLock.Lock()
+	if session.idleIndex >= 0 && !session.IsClosed() {
+		session.idleSince = time.Now()
+	}
+	c.idleSessionLock.Unlock()
 }
 
 func (c *Client) removeIdleSessionLocked(index int) *Session {

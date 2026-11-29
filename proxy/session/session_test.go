@@ -124,12 +124,12 @@ func TestSessionHandshakeFailurePropagates(t *testing.T) {
 		_ = stream.HandshakeFailure(errors.New("dial failed"))
 		stream.Close()
 	}, paddingFactory)
-	server.peerVersion = 2
+	server.peerVersion.Store(2)
 	go server.Run()
 	defer server.Close()
 
 	client := NewClientSession(clientConn, paddingFactory)
-	client.peerVersion = 2
+	client.peerVersion.Store(2)
 	client.Run()
 	defer client.Close()
 
@@ -586,6 +586,115 @@ func TestWriteDataFrameSplitsLargePayload(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestCreateStreamRetriesStaleIdleSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var dials int
+	var mu sync.Mutex
+	client := NewClient(ctx, func(context.Context) (net.Conn, error) {
+		mu.Lock()
+		dials++
+		mu.Unlock()
+		return newBlockingTestConn(), nil
+	}, newTestPaddingFactory("stop=0"), time.Hour, time.Hour, 0)
+	defer client.Close()
+
+	// Insert a stale idle session whose underlying write fails.
+	stale := NewClientSession(&failingWriteConn{blockingTestConn: newBlockingTestConn()}, newTestPaddingFactory("stop=0"))
+	stale.seq = 99
+	stale.streamId.Store(1) // simulate already-used session (buffering=false)
+	client.putIdleSession(stale)
+
+	conn, err := client.CreateStream(ctx)
+	if err != nil {
+		t.Fatalf("CreateStream failed instead of retrying stale idle session: %v", err)
+	}
+	defer conn.Close()
+
+	if !stale.IsClosed() {
+		t.Fatal("stale idle session was not closed")
+	}
+	mu.Lock()
+	gotDials := dials
+	mu.Unlock()
+	if gotDials != 1 {
+		t.Fatalf("dial count = %d, want 1", gotDials)
+	}
+}
+
+func TestIdleCleanupProbesRetainedSessionsAndEvictsDead(t *testing.T) {
+	paddingFactory := newTestPaddingFactory("stop=0")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := NewClient(ctx, func(context.Context) (net.Conn, error) {
+		return newBlockingTestConn(), nil
+	}, paddingFactory, time.Hour, time.Hour, 2)
+	client.idlePingTimeout = 40 * time.Millisecond
+	defer client.Close()
+
+	// Live v2 session backed by a real server session.
+	liveClientConn, liveServerConn := net.Pipe()
+	defer liveClientConn.Close()
+	defer liveServerConn.Close()
+	liveServer := NewServerSession(liveServerConn, func(stream *Stream) { stream.Close() }, paddingFactory)
+	go liveServer.Run()
+	defer liveServer.Close()
+
+	live := NewClientSession(liveClientConn, paddingFactory)
+	live.seq = 1
+	live.Run()
+	defer live.Close()
+	stream, err := live.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, func() bool {
+		return live.peerVersion.Load() >= 2
+	})
+	_ = stream.Close()
+	client.putIdleSession(live)
+
+	// Dead v2 session whose peer never replies to heartbeats.
+	dead := NewClientSession(newBlockingTestConn(), paddingFactory)
+	dead.seq = 2
+	dead.peerVersion.Store(2)
+	dead.streamId.Store(1)
+	dead.dieHook = func() {
+		client.idleSessionLock.Lock()
+		if dead.idleIndex >= 0 {
+			client.removeIdleSessionLocked(dead.idleIndex)
+		}
+		client.idleSessionLock.Unlock()
+	}
+	client.putIdleSession(dead)
+
+	client.idleCleanupExpTime(time.Now().Add(time.Hour))
+
+	waitFor(t, time.Second, func() bool {
+		return dead.IsClosed()
+	})
+	if live.IsClosed() {
+		t.Fatal("live retained idle session was closed by heartbeat probe")
+	}
+	got := client.getIdleSession()
+	if got != live {
+		t.Fatalf("remaining idle session = %v, want live session", got)
+	}
+}
+
+type failingWriteConn struct {
+	*blockingTestConn
+}
+
+func (*failingWriteConn) Write([]byte) (int, error) {
+	return 0, io.ErrClosedPipe
 }
 
 func mustEncodeTestFrame(t *testing.T, cmd byte, sid uint32, data []byte) []byte {

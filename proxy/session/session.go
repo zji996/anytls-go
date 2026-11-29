@@ -38,6 +38,11 @@ type Session struct {
 	synDone     func()
 	synDoneLock sync.Mutex
 
+	heartSeq    atomic.Uint32
+	heartLock   sync.Mutex
+	heartWaitID uint32
+	heartWaitCh chan struct{}
+
 	// pool
 	seq        uint64
 	idleSince  time.Time
@@ -46,7 +51,7 @@ type Session struct {
 	paddingRNG randv2.ChaCha8
 	paddingBuf [16]int
 
-	peerVersion byte
+	peerVersion atomic.Uint32
 
 	// client
 	isClient    bool
@@ -162,7 +167,7 @@ func (s *Session) OpenStream() (*Stream, error) {
 	}
 	s.streamLock.Unlock()
 
-	if sid >= 2 && s.peerVersion >= 2 {
+	if sid >= 2 && s.peerVersion.Load() >= 2 {
 		s.synDoneLock.Lock()
 		if s.synDone != nil {
 			s.synDone()
@@ -315,7 +320,7 @@ func (s *Session) recvLoop() error {
 						}
 						// check client's version
 						if v, err := strconv.Atoi(m["v"]); err == nil && v >= 2 {
-							s.peerVersion = byte(v)
+							s.peerVersion.Store(uint32(v))
 							// send cmdServerSettings
 							f := newFrame(cmdServerSettings, 0)
 							f.data = util.StringMap{
@@ -363,8 +368,12 @@ func (s *Session) recvLoop() error {
 					return err
 				}
 			case cmdHeartResponse:
-				// Active keepalive checking is not implemented yet
-				break
+				s.heartLock.Lock()
+				if s.heartWaitCh != nil && (sid == s.heartWaitID || sid == 0) {
+					close(s.heartWaitCh)
+					s.heartWaitCh = nil
+				}
+				s.heartLock.Unlock()
 			case cmdServerSettings:
 				if hdr.Length() > 0 {
 					buffer := buf.Get(int(hdr.Length()))
@@ -375,8 +384,8 @@ func (s *Session) recvLoop() error {
 					if s.isClient {
 						// check server's version
 						m := util.StringMapFromBytes(buffer)
-						if v, err := strconv.Atoi(m["v"]); err == nil {
-							s.peerVersion = byte(v)
+						if v, err := strconv.Atoi(m["v"]); err == nil && v > 0 {
+							s.peerVersion.Store(uint32(v))
 						}
 					}
 					buf.Put(buffer)
@@ -387,6 +396,55 @@ func (s *Session) recvLoop() error {
 		} else {
 			return err
 		}
+	}
+}
+
+func (s *Session) canPing() bool {
+	return !s.IsClosed() && s.peerVersion.Load() >= 2 && s.streamId.Load() > 0
+}
+
+func (s *Session) Ping(timeout time.Duration) error {
+	if !s.canPing() {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+
+	seq := s.heartSeq.Add(1)
+	ch := make(chan struct{})
+	s.heartLock.Lock()
+	if s.heartWaitCh != nil {
+		s.heartLock.Unlock()
+		return nil
+	}
+	s.heartWaitID = seq
+	s.heartWaitCh = ch
+	s.heartLock.Unlock()
+
+	defer func() {
+		s.heartLock.Lock()
+		if s.heartWaitCh == ch {
+			s.heartWaitCh = nil
+		}
+		s.heartLock.Unlock()
+	}()
+
+	if _, err := s.writeControlFrame(newFrame(cmdHeartRequest, seq)); err != nil {
+		return err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+		return nil
+	case <-s.die:
+		return io.ErrClosedPipe
+	case <-timer.C:
+		_ = s.Close()
+		return os.ErrDeadlineExceeded
 	}
 }
 
