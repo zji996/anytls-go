@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func BenchmarkEncodeFrameRaw(b *testing.B) {
@@ -162,4 +163,53 @@ func BenchmarkPaddingSizesRandomSessionRNG(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = factory.GenerateRecordPayloadSizesWithRNGInto(uint32(i%2), rng, destination[:])
 	}
+}
+
+func BenchmarkSessionReceiveFrameReadWaiter(b *testing.B) {
+	payload := make([]byte, 16*1024)
+	frame := mustEncodeBenchmarkFrame(b, cmdPSH, 1, payload)
+	local, remote := net.Pipe()
+	defer remote.Close()
+
+	s := NewClientSession(local, newTestPaddingFactory("stop=0"))
+	stream := newStream(1, s)
+	if stream.InitializeReadWaiter(N.ReadWaitOptions{}) {
+		b.Fatal("expected zero-copy ReadWaiter")
+	}
+	s.streams[1] = stream
+	recvDone := make(chan struct{})
+	go func() {
+		_ = s.recvLoop()
+		close(recvDone)
+	}()
+	writeDone := make(chan error, 1)
+	frameRead := make(chan struct{})
+	go func() {
+		for i := 0; i < b.N; i++ {
+			if _, err := remote.Write(frame); err != nil {
+				writeDone <- err
+				return
+			}
+			<-frameRead
+		}
+		writeDone <- nil
+	}()
+
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buffer, err := stream.WaitReadBuffer()
+		if err != nil {
+			b.Fatal(err)
+		}
+		buffer.Release()
+		frameRead <- struct{}{}
+	}
+	b.StopTimer()
+	if err := <-writeDone; err != nil {
+		b.Fatal(err)
+	}
+	_ = s.Close()
+	<-recvDone
 }

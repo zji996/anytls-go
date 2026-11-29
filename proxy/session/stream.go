@@ -11,16 +11,31 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
+	N "github.com/sagernet/sing/common/network"
 )
 
 const streamReceiveQueueSize = 16
 
 type incomingChunk struct {
 	data   []byte
+	buf    *buf.Buffer
 	pooled bool
 }
 
+func (c *incomingChunk) bytes() []byte {
+	if c.buf != nil {
+		return c.buf.Bytes()
+	}
+	return c.data
+}
+
 func (c *incomingChunk) release() {
+	if c.buf != nil {
+		c.buf.Release()
+		c.buf = nil
+		c.data = nil
+		return
+	}
 	if c.pooled && c.data != nil {
 		_ = buf.Put(c.data)
 	}
@@ -46,11 +61,12 @@ type Stream struct {
 	recvCloseOnce sync.Once
 	remoteDone    chan struct{}
 	remoteOnce    sync.Once
-	readDeadline  pipe.PipeDeadline
-	writeDeadline pipe.PipeDeadline
-	writesActive  atomic.Int32
-	writeWatching atomic.Bool
-	writeState    chan struct{}
+	readDeadline    pipe.PipeDeadline
+	writeDeadline   pipe.PipeDeadline
+	writesActive    atomic.Int32
+	writeWatching   atomic.Bool
+	writeState      chan struct{}
+	readWaitEnabled atomic.Bool
 
 	dieOnce sync.Once
 	dieHook func()
@@ -82,10 +98,11 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 	for {
-		if s.readOffset < len(s.readChunk.data) {
-			n = copy(b, s.readChunk.data[s.readOffset:])
+		chunkBytes := s.readChunk.bytes()
+		if s.readOffset < len(chunkBytes) {
+			n = copy(b, chunkBytes[s.readOffset:])
 			s.readOffset += n
-			if s.readOffset == len(s.readChunk.data) {
+			if s.readOffset == len(chunkBytes) {
 				s.readChunk.release()
 				s.readOffset = 0
 			}
@@ -129,11 +146,14 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 
 // Write implements net.Conn
 func (s *Stream) Write(b []byte) (n int, err error) {
-	deadline := s.writeDeadline.Wait()
-	select {
-	case <-deadline:
-		return 0, os.ErrDeadlineExceeded
-	default:
+	var deadline chan struct{}
+	if s.writeDeadline.IsSet() {
+		deadline = s.writeDeadline.Wait()
+		select {
+		case <-deadline:
+			return 0, os.ErrDeadlineExceeded
+		default:
+		}
 	}
 	if dieErr := s.loadDieErr(); dieErr != nil {
 		return 0, dieErr
@@ -143,10 +163,15 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 	defer s.endWrite()
 
 	n, err = s.sess.writeDataFrame(s.id, b)
-	select {
-	case <-deadline:
-		return n, os.ErrDeadlineExceeded
-	default:
+	if deadline != nil || s.writeDeadline.IsSet() {
+		if deadline == nil {
+			deadline = s.writeDeadline.Wait()
+		}
+		select {
+		case <-deadline:
+			return n, os.ErrDeadlineExceeded
+		default:
+		}
 	}
 	return
 }
@@ -163,6 +188,68 @@ func (s *Stream) ReadBuffer(buffer *buf.Buffer) error {
 	return err
 }
 
+func (s *Stream) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	if options.NeedHeadroom() {
+		return true
+	}
+	s.readWaitEnabled.Store(true)
+	return false
+}
+
+func (s *Stream) WaitReadBuffer() (*buf.Buffer, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	for {
+		chunkBytes := s.readChunk.bytes()
+		if s.readOffset < len(chunkBytes) {
+			if s.readOffset == 0 && s.readChunk.buf != nil {
+				buffer := s.readChunk.buf
+				s.readChunk = incomingChunk{}
+				return buffer, nil
+			}
+			remain := chunkBytes[s.readOffset:]
+			buffer := buf.NewSize(len(remain))
+			_, _ = buffer.Write(remain)
+			s.readChunk.release()
+			s.readOffset = 0
+			return buffer, nil
+		}
+		select {
+		case chunk := <-s.recvCh:
+			s.readChunk = chunk
+			s.readOffset = 0
+			continue
+		default:
+		}
+
+		select {
+		case <-s.recvDone:
+			return nil, s.readCloseError()
+		case <-s.sess.die:
+			return nil, s.readCloseError()
+		case <-s.readDeadline.Wait():
+			return nil, os.ErrDeadlineExceeded
+		case <-s.remoteDone:
+			return nil, io.EOF
+		default:
+		}
+
+		select {
+		case chunk := <-s.recvCh:
+			s.readChunk = chunk
+			s.readOffset = 0
+		case <-s.recvDone:
+			return nil, s.readCloseError()
+		case <-s.sess.die:
+			return nil, s.readCloseError()
+		case <-s.readDeadline.Wait():
+			return nil, os.ErrDeadlineExceeded
+		case <-s.remoteDone:
+			continue
+		}
+	}
+}
+
 func (s *Stream) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
 	if buffer.Len() == 0 {
@@ -173,11 +260,14 @@ func (s *Stream) WriteBuffer(buffer *buf.Buffer) error {
 		return err
 	}
 
-	deadline := s.writeDeadline.Wait()
-	select {
-	case <-deadline:
-		return os.ErrDeadlineExceeded
-	default:
+	var deadline chan struct{}
+	if s.writeDeadline.IsSet() {
+		deadline = s.writeDeadline.Wait()
+		select {
+		case <-deadline:
+			return os.ErrDeadlineExceeded
+		default:
+		}
 	}
 	if dieErr := s.loadDieErr(); dieErr != nil {
 		return dieErr
@@ -192,10 +282,15 @@ func (s *Stream) WriteBuffer(buffer *buf.Buffer) error {
 	s.beginWrite()
 	defer s.endWrite()
 	err := s.sess.writeEncodedPayloadFrame(buffer.Bytes())
-	select {
-	case <-deadline:
-		return os.ErrDeadlineExceeded
-	default:
+	if deadline != nil || s.writeDeadline.IsSet() {
+		if deadline == nil {
+			deadline = s.writeDeadline.Wait()
+		}
+		select {
+		case <-deadline:
+			return os.ErrDeadlineExceeded
+		default:
+		}
 	}
 	return err
 }
@@ -266,12 +361,18 @@ func (s *Stream) closeWithError(err error) error {
 	}
 }
 
+var _ N.ReadWaiter = (*Stream)(nil)
+
 func (s *Stream) queueIncoming(data []byte) bool {
 	return s.queueIncomingChunk(incomingChunk{data: data})
 }
 
 func (s *Stream) queueIncomingPooled(data []byte) bool {
 	return s.queueIncomingChunk(incomingChunk{data: data, pooled: true})
+}
+
+func (s *Stream) queueIncomingBuffer(buffer *buf.Buffer) bool {
+	return s.queueIncomingChunk(incomingChunk{buf: buffer})
 }
 
 func (s *Stream) queueIncomingChunk(chunk incomingChunk) bool {
@@ -359,19 +460,19 @@ func (s *Stream) SetDeadline(t time.Time) error {
 }
 
 func (s *Stream) beginWrite() {
-	if s.writesActive.Add(1) == 1 {
+	if s.writesActive.Add(1) == 1 && s.writeWatching.Load() {
 		select {
 		case <-s.writeState:
 		default:
 		}
 	}
-	if !s.writeDeadline.Deadline().IsZero() {
+	if s.writeDeadline.IsSet() {
 		s.ensureWriteDeadlineWatcher()
 	}
 }
 
 func (s *Stream) endWrite() {
-	if s.writesActive.Add(-1) == 0 {
+	if s.writesActive.Add(-1) == 0 && s.writeWatching.Load() {
 		select {
 		case s.writeState <- struct{}{}:
 		default:
@@ -386,12 +487,12 @@ func (s *Stream) ensureWriteDeadlineWatcher() {
 	go func() {
 		defer func() {
 			s.writeWatching.Store(false)
-			if s.writesActive.Load() > 0 && !s.writeDeadline.Deadline().IsZero() {
+			if s.writesActive.Load() > 0 && s.writeDeadline.IsSet() {
 				s.ensureWriteDeadlineWatcher()
 			}
 		}()
 		for {
-			if s.writeDeadline.Deadline().IsZero() {
+			if s.writesActive.Load() == 0 || !s.writeDeadline.IsSet() {
 				return
 			}
 			deadline := s.writeDeadline.Wait()

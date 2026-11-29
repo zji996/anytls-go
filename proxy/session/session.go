@@ -240,23 +240,40 @@ func (s *Session) recvLoop() error {
 			sid := hdr.StreamID()
 			switch hdr.Cmd() {
 			case cmdPSH:
-				if hdr.Length() > 0 {
-					buffer := buf.Get(int(hdr.Length()))
-					if _, err := io.ReadFull(s.conn, buffer); err == nil {
-						s.streamLock.RLock()
-						stream, ok := s.streams[sid]
-						s.streamLock.RUnlock()
-						if ok {
-							if stream.queueIncomingPooled(buffer) {
-								buffer = nil
+				if payloadLen := int(hdr.Length()); payloadLen > 0 {
+					s.streamLock.RLock()
+					stream, ok := s.streams[sid]
+					s.streamLock.RUnlock()
+					if ok && stream.readWaitEnabled.Load() {
+						buffer := buf.NewSize(payloadLen)
+						if _, err := io.ReadFull(s.conn, buffer.Extend(payloadLen)); err == nil {
+							if !stream.queueIncomingBuffer(buffer) {
+								buffer.Release()
 							}
-						}
-						if buffer != nil {
-							_ = buf.Put(buffer)
+						} else {
+							buffer.Release()
+							return err
 						}
 					} else {
-						_ = buf.Put(buffer)
-						return err
+						buffer := buf.Get(payloadLen)
+						if _, err := io.ReadFull(s.conn, buffer); err == nil {
+							if !ok {
+								s.streamLock.RLock()
+								stream, ok = s.streams[sid]
+								s.streamLock.RUnlock()
+							}
+							if ok {
+								if stream.queueIncomingPooled(buffer) {
+									buffer = nil
+								}
+							}
+							if buffer != nil {
+								_ = buf.Put(buffer)
+							}
+						} else {
+							_ = buf.Put(buffer)
+							return err
+						}
 					}
 				}
 			case cmdSYN: // should be server only

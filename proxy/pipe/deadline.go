@@ -2,6 +2,7 @@ package pipe
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type PipeDeadline struct {
 	timer  *time.Timer
 	cancel chan struct{} // Must be non-nil
 	value  time.Time
+	active atomic.Bool
 }
 
 func MakePipeDeadline() PipeDeadline {
@@ -39,8 +41,10 @@ func (d *PipeDeadline) Set(t time.Time) {
 		if closed {
 			d.cancel = make(chan struct{})
 		}
+		d.active.Store(false)
 		return
 	}
+	d.active.Store(true)
 
 	// Time in the future, setup a timer to cancel in the future.
 	if dur := time.Until(t); dur > 0 {
@@ -57,6 +61,10 @@ func (d *PipeDeadline) Set(t time.Time) {
 	if !closed {
 		close(d.cancel)
 	}
+}
+
+func (d *PipeDeadline) IsSet() bool {
+	return d.active.Load()
 }
 
 func (d *PipeDeadline) Deadline() time.Time {

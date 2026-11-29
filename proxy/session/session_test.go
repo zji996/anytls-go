@@ -16,6 +16,8 @@ import (
 
 	"github.com/sagernet/sing/common/atomic"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestSessionRoundTripOverNetPipe(t *testing.T) {
@@ -771,6 +773,94 @@ func TestOpenStreamWithDataCoalescesWrites(t *testing.T) {
 	}
 	_ = s1.Close()
 	_ = s2.Close()
+}
+
+func TestStreamReadWaiterZeroCopyAndFallback(t *testing.T) {
+	s := NewClientSession(&discardConn{}, newTestPaddingFactory("stop=0"))
+	stream := newStream(1, s)
+	defer stream.closeLocally()
+
+	if !stream.InitializeReadWaiter(N.ReadWaitOptions{FrontHeadroom: 4}) {
+		t.Fatal("InitializeReadWaiter with headroom returned needCopy=false")
+	}
+	if stream.readWaitEnabled.Load() {
+		t.Fatal("readWaitEnabled should remain false when headroom is requested")
+	}
+	if stream.InitializeReadWaiter(N.ReadWaitOptions{}) {
+		t.Fatal("InitializeReadWaiter without headroom returned needCopy=true")
+	}
+	if !stream.readWaitEnabled.Load() {
+		t.Fatal("readWaitEnabled should be true after zero-headroom init")
+	}
+
+	// Queue a non-Buffer chunk (simulating data arrived before init), read 2 bytes,
+	// then queue a managed *buf.Buffer chunk and verify WaitReadBuffer drains both in order.
+	if !stream.queueIncoming([]byte("hello")) {
+		t.Fatal("queueIncoming failed")
+	}
+	partial := make([]byte, 2)
+	if _, err := io.ReadFull(stream, partial); err != nil {
+		t.Fatal(err)
+	}
+	if string(partial) != "he" {
+		t.Fatalf("partial read = %q, want he", partial)
+	}
+
+	directBuf := buf.NewSize(6)
+	_, _ = directBuf.Write([]byte(" world"))
+	if !stream.queueIncomingBuffer(directBuf) {
+		t.Fatal("queueIncomingBuffer failed")
+	}
+	stream.closeRemotely()
+
+	var out strings.Builder
+	n, err := bufio.Copy(&out, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 9 || out.String() != "llo world" {
+		t.Fatalf("bufio.Copy wrote %d bytes %q, want 9 %q", n, out.String(), "llo world")
+	}
+}
+
+func TestSessionRecvLoopWithReadWaiterCopy(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	paddingFactory := newTestPaddingFactory("stop=0")
+	payload := strings.Repeat("0123456789abcdef", 2048) // 32 KiB
+	serverErr := make(chan error, 1)
+
+	server := NewServerSession(serverConn, func(stream *Stream) {
+		defer stream.Close()
+		_, err := stream.Write([]byte(payload))
+		serverErr <- err
+	}, paddingFactory)
+	go server.Run()
+	defer server.Close()
+
+	client := NewClientSession(clientConn, paddingFactory)
+	client.Run()
+	defer client.Close()
+
+	stream, err := client.OpenStreamWithData([]byte("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	var dst strings.Builder
+	n, err := bufio.Copy(&dst, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(payload)) || dst.String() != payload {
+		t.Fatalf("copied %d bytes, want %d", n, len(payload))
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustEncodeTestFrame(t *testing.T, cmd byte, sid uint32, data []byte) []byte {
