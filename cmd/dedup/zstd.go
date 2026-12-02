@@ -50,7 +50,8 @@ var (
 		// fastest level: the output only crosses a LAN, or, rarely, is a
 		// resend the tunnel already carried once.
 		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest),
-			zstd.WithEncoderConcurrency(min(4, runtime.GOMAXPROCS(0))), zstd.WithLowerEncoderMem(true))
+			zstd.WithEncoderConcurrency(min(4, runtime.GOMAXPROCS(0))), zstd.WithLowerEncoderMem(true),
+			zstd.WithAllLitEntropyCompression(true))
 		if err != nil {
 			panic(err)
 		}

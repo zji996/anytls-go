@@ -653,3 +653,77 @@ func TestLaneDialsViaWithItsUser(t *testing.T) {
 		t.Fatal("mallory got through a via that only knows bob")
 	}
 }
+
+func TestFrontSnapshotMergesByHostAndPlainReasons(t *testing.T) {
+	c := newFrontChain(t, true)
+	images := []string{image(200 << 10), image(200 << 10)}
+	// Framed requests across default, alice, and bob lanes.
+	c.post(t, c.client, conversation(1, images))
+	c.post(t, c.clientAs("alice"), conversation(1, images))
+	c.post(t, c.clientAs("bob"), conversation(2, images))
+	// Plain requests across lanes: GET (method) and small POST (small).
+	resp, err := c.clientAs("alice").Get("https://example.com/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	small := []byte(`{"ping":true}`)
+	resp, err = c.clientAs("bob").Post("https://example.com/v1/ping", "application/json", bytes.NewReader(small))
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	s := c.front.snapshot()
+	byHost := s["by_host"].(map[string]map[string]int64)
+	hostStats, ok := byHost["example.com"]
+	if !ok {
+		t.Fatalf("missing example.com in front by_host: %v", byHost)
+	}
+	if hostStats["framed"] != 3 {
+		t.Fatalf("merged example.com framed = %d, want 3", hostStats["framed"])
+	}
+	if hostStats["plain"] != 2 {
+		t.Fatalf("merged example.com plain = %d, want 2", hostStats["plain"])
+	}
+	if hostStats["plain_bytes"] != int64(len(small)) {
+		t.Fatalf("merged example.com plain_bytes = %d, want %d", hostStats["plain_bytes"], len(small))
+	}
+	if hostStats["original_bytes"] != s["original_bytes"].(int64) {
+		t.Fatalf("merged original_bytes %d != total %d", hostStats["original_bytes"], s["original_bytes"])
+	}
+	if hostStats["sent_bytes"] != s["sent_bytes"].(int64) {
+		t.Fatalf("merged sent_bytes %d != total %d", hostStats["sent_bytes"], s["sent_bytes"])
+	}
+	pr := s["plain_reasons"].(map[string]int64)
+	if pr["method"] != 1 || pr["small"] != 1 {
+		t.Fatalf("merged plain_reasons = %v, want method=1 small=1", pr)
+	}
+}
+
+func TestMergeHostStatsCapsAtMaxAndFoldsToOther(t *testing.T) {
+	lane1 := map[string]map[string]int64{}
+	lane2 := map[string]map[string]int64{}
+	for i := 0; i < 40; i++ {
+		lane1[fmt.Sprintf("a-%02d.example", i)] = map[string]int64{"framed": 1, "original_bytes": 100}
+		lane2[fmt.Sprintf("b-%02d.example", i)] = map[string]int64{"framed": 2, "original_bytes": 200}
+	}
+	merged := map[string]map[string]int64{}
+	mergeHostStats(merged, lane1)
+	mergeHostStats(merged, lane2)
+
+	if len(merged) != maxStatsHosts+1 {
+		t.Fatalf("merged has %d entries, want %d (%d hosts + _other)", len(merged), maxStatsHosts+1, maxStatsHosts)
+	}
+	other, ok := merged[otherStatsHost]
+	if !ok {
+		t.Fatalf("missing %q bucket in merged: %v", otherStatsHost, merged)
+	}
+	// 80 distinct hosts -> 64 named, 16 from lane2 folded into _other.
+	if other["framed"] != 32 || other["original_bytes"] != 3200 {
+		t.Fatalf("_other = %v, want framed=32 original_bytes=3200", other)
+	}
+}

@@ -37,14 +37,14 @@ func runEncode(args []string) {
 	maxBodyMiB := fs.Int64("max-body-mib", 64, "largest body that is deduplicated; larger ones pass through")
 	inflightMiB := fs.Int64("inflight-mib", 256, "memory for requests being deduplicated, 2x body + 2 MiB each; others pass through")
 	inflightWait := fs.Duration("inflight-wait", 3*time.Second, "how long a request may wait for -inflight-mib before it passes through")
-	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/8 + inflight + 64 + image budgets; GOMEMLIMIT overrides)")
+	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64 + image budgets; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the encoder before the proxies (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
 	probe := fs.Duration("probe-interval", 5*time.Second, "decoder health check interval")
 	drain := fs.Duration("drain", 30*time.Second, "on SIGTERM, time for open requests to finish")
 	imagesFlag := fs.String("images", imagesOff, "PNG data URLs: off, shadow (measure what WebP would save; requests are not changed) or webp (send them as WebP)")
 	imagesQuality := fs.Int("images-quality", 85, "WebP quality; every encoder in front of one origin must use the same")
-	imagesWait := fs.Duration("images-wait", 2*time.Second, "webp: how long a request waits for its new images; later ones go as PNG and stay PNG")
+	imagesWait := fs.Duration("images-wait", 4*time.Second, "webp: how long a request waits for its new images; later ones go as PNG and stay PNG")
 	// One per core: more threads than cores slow every transcode, and a request
 	// then sheds the larger screenshots it would have waited for.
 	imagesWorkers := fs.Int("images-workers", min(runtime.NumCPU(), 16), "background transcodes at a time, each on a thread of lower CPU priority")
@@ -65,11 +65,11 @@ func runEncode(args []string) {
 		log.Fatal(err)
 	}
 	if *memoryMiB == 0 {
-		*memoryMiB = *indexMiB/8 + *inflightMiB + 64
+		*memoryMiB = *indexMiB/32 + *inflightMiB + 64
 		if images != nil {
-			// Native, -index-mib 896, webp: 864 MiB Go
-			// (112+256+64+64+240+128) and at most 144 MiB in libwebp,
-			// 1008 MiB in all, under the encoders' MemoryMax=1500M.
+			// Native, -index-mib 896, webp: 780 MiB Go
+			// (28+256+64+64+240+128) and at most 144 MiB in libwebp,
+			// 924 MiB in all, under the encoders' MemoryMax=1500M.
 			*memoryMiB += imageQueueMiB + imageDecodeGoMiB
 			if images.mode == imagesWebp {
 				*memoryMiB += imageCacheMiB
@@ -116,6 +116,7 @@ func runDecode(args []string) {
 	cacheMiB := fs.Int64("cache-mib", 1024, "chunk bytes kept; they cost about 1.25x this")
 	maxBodyMiB := fs.Int64("max-body-mib", 64, "largest body that is deduplicated")
 	inflightMiB := fs.Int64("inflight-mib", 256, "memory for frames being rebuilt; past it the encoder resends originals, which stream")
+	inflightWait := fs.Duration("inflight-wait", 2*time.Second, "how long a frame may wait for -inflight-mib before the encoder resends plain")
 	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = cache*1.25 + inflight + 64; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the decoder first (0 = leave)")
 	drain := fs.Duration("drain", 30*time.Second, "on SIGTERM, time for open requests to finish")
@@ -135,6 +136,7 @@ func runDecode(args []string) {
 
 	dec := newDecoder(route{table: table}, *cacheMiB<<20, *maxBodyMiB<<20)
 	dec.inflight.limit = *inflightMiB << 20
+	dec.inflightWait = *inflightWait
 	serveAdmin(*admin, dec.snapshot)
 	reloadOnHangup(table, *routes)
 

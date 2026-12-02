@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -365,7 +366,11 @@ func (f *front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *front) snapshot() map[string]any {
 	s := map[string]any{}
 	lanes := map[string]any{}
-	for _, l := range f.lanes.all() {
+	plainReasons := map[string]int64{}
+	byHost := map[string]map[string]int64{}
+	all := f.lanes.all()
+	slices.SortFunc(all, func(a, b *lane) int { return strings.Compare(a.name, b.name) })
+	for _, l := range all {
 		ls := l.enc.snapshot()
 		delete(ls, "role")
 		lanes[l.name] = ls
@@ -375,6 +380,14 @@ func (f *front) snapshot() map[string]any {
 				s[k] = total + n
 			}
 		}
+		if pr, ok := ls["plain_reasons"].(map[string]int64); ok {
+			for reason, count := range pr {
+				plainReasons[reason] += count
+			}
+		}
+		if bh, ok := ls["by_host"].(map[string]map[string]int64); ok {
+			mergeHostStats(byHost, bh)
+		}
 	}
 	orig, _ := s["original_bytes"].(int64)
 	sent, _ := s["sent_bytes"].(int64)
@@ -382,11 +395,13 @@ func (f *front) snapshot() map[string]any {
 		s["ratio"] = float64(orig) / float64(sent)
 	}
 	s["inflight_bytes"] = int64(0)
-	if all := f.lanes.all(); len(all) > 0 {
+	if len(all) > 0 {
 		s["inflight_bytes"] = all[0].enc.inflight.used.Load()
 	}
 	s["role"] = "front"
 	s["lanes"] = lanes
+	s["plain_reasons"] = plainReasons
+	s["by_host"] = byHost
 	s["intercepted_conns"] = f.intercepted.Load()
 	s["passed_conns"] = f.passed.Load()
 	s["refused_conns"] = f.refused.Load()

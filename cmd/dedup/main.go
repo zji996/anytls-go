@@ -89,12 +89,12 @@ func runFront(args []string) {
 	domains := fs.String("domains", "", "comma-separated domains whose TLS is intercepted")
 	caDir := fs.String("ca-dir", "", "directory with ca.pem and ca.key")
 	admin := fs.String("admin", "", "loopback address for GET /stats")
-	indexMiB := fs.Int64("index-mib", 230, "content indexed as held by each exit's decoder; keep at about 90% of its -cache-mib; costs up to an eighth of it")
+	indexMiB := fs.Int64("index-mib", 230, "content indexed as held by each exit's decoder; keep at about 90% of its -cache-mib; costs about 1/32 of it")
 	maxBodyMiB := fs.Int64("max-body-mib", 64, "largest body that is deduplicated; larger ones pass through")
 	inflightMiB := fs.Int64("inflight-mib", 128, "memory for requests being deduplicated, 2x body + 2 MiB each; others pass through")
 	inflightWait := fs.Duration("inflight-wait", 3*time.Second, "how long a request may wait for -inflight-mib before it passes through")
 	maxConns := fs.Int("max-conns", 256, "open proxy connections; more are refused (0 = no limit)")
-	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/8 + inflight + 64; GOMEMLIMIT overrides)")
+	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the front before the proxy (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
 	probe := fs.Duration("probe-interval", 5*time.Second, "decoder health check interval")
@@ -109,7 +109,7 @@ func runFront(args []string) {
 		log.Fatal("-via and -ca-dir are required")
 	}
 	if *memoryMiB == 0 {
-		*memoryMiB = *indexMiB/8 + *inflightMiB + 64
+		*memoryMiB = *indexMiB/32 + *inflightMiB + 64
 	}
 	setMemoryLimit(*memoryMiB)
 	preferOOMKill(*oomScore)
@@ -269,7 +269,8 @@ func runBack(args []string) {
 	admin := fs.String("admin", "", "loopback address for GET /stats")
 	cacheMiB := fs.Int64("cache-mib", 256, "chunk bytes kept; they cost about 1.25x this")
 	maxBodyMiB := fs.Int64("max-body-mib", 64, "largest body that is deduplicated")
-	inflightMiB := fs.Int64("inflight-mib", 64, "memory for frames being rebuilt; past it the front resends originals, which stream")
+	inflightMiB := fs.Int64("inflight-mib", 128, "memory for frames being rebuilt; past it the front resends originals, which stream")
+	inflightWait := fs.Duration("inflight-wait", 2*time.Second, "how long a frame may wait for -inflight-mib before the encoder resends plain")
 	drain := fs.Duration("drain", 30*time.Second, "on SIGTERM, time for open requests to finish")
 	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = cache*1.25 + inflight + 64; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the back before the anytls server (0 = leave)")
@@ -311,6 +312,7 @@ func runBack(args []string) {
 	}
 	dec := newDecoder(up, *cacheMiB<<20, *maxBodyMiB<<20)
 	dec.inflight.limit = *inflightMiB << 20
+	dec.inflightWait = *inflightWait
 	if err := loadBackDomains(dec, *domains, *domainsFile); err != nil {
 		log.Fatal(err)
 	}

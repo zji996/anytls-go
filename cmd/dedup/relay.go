@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,10 +130,197 @@ func gzipLast(plain *http.Transport) http.RoundTripper {
 	})
 }
 
+type plainReason int
+
+const (
+	plainNone plainReason = iota
+	plainUnhealthy
+	plainMethod
+	plainSmall
+	plainChunked
+	plainCoding
+	plainTooLarge
+	plainUpgrade
+	plainBusy
+	plainEncodeErr
+	plainZstdFail
+	plainReasonCount
+)
+
+var plainReasonNames = [plainReasonCount]string{
+	plainUnhealthy: "unhealthy",
+	plainMethod:    "method",
+	plainSmall:     "small",
+	plainChunked:   "chunked",
+	plainCoding:    "coding",
+	plainTooLarge:  "too_large",
+	plainUpgrade:   "upgrade",
+	plainBusy:      "busy",
+	plainEncodeErr: "encode_err",
+	plainZstdFail:  "zstd_fail",
+}
+
+const (
+	maxStatsHosts  = 64
+	otherStatsHost = "_other"
+)
+
+func normalizeHost(hostport string) string {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname(hostport))), ".")
+	if h == "" {
+		return otherStatsHost
+	}
+	return h
+}
+
+type hostCounters struct {
+	framed        atomic.Int64
+	plain         atomic.Int64
+	originalBytes atomic.Int64
+	sentBytes     atomic.Int64
+	refBytes      atomic.Int64
+	plainBytes    atomic.Int64
+}
+
+func (c *hostCounters) snapshot() map[string]int64 {
+	return map[string]int64{
+		"framed":         c.framed.Load(),
+		"plain":          c.plain.Load(),
+		"original_bytes": c.originalBytes.Load(),
+		"sent_bytes":     c.sentBytes.Load(),
+		"ref_bytes":      c.refBytes.Load(),
+		"plain_bytes":    c.plainBytes.Load(),
+	}
+}
+
+func (c *hostCounters) nonZero() bool {
+	return c.framed.Load() != 0 || c.plain.Load() != 0 ||
+		c.originalBytes.Load() != 0 || c.sentBytes.Load() != 0 ||
+		c.refBytes.Load() != 0 || c.plainBytes.Load() != 0
+}
+
+type hostStats struct {
+	mu    sync.RWMutex
+	hosts map[string]*hostCounters
+	other hostCounters
+}
+
+func (h *hostStats) get(hostport string) *hostCounters {
+	name := normalizeHost(hostport)
+	if name == otherStatsHost {
+		return &h.other
+	}
+	h.mu.RLock()
+	if c := h.hosts[name]; c != nil {
+		h.mu.RUnlock()
+		return c
+	}
+	h.mu.RUnlock()
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hosts == nil {
+		h.hosts = make(map[string]*hostCounters)
+	}
+	if c := h.hosts[name]; c != nil {
+		return c
+	}
+	if len(h.hosts) >= maxStatsHosts {
+		return &h.other
+	}
+	c := &hostCounters{}
+	h.hosts[name] = c
+	return c
+}
+
+func (h *hostStats) snapshot() map[string]map[string]int64 {
+	h.mu.RLock()
+	out := make(map[string]map[string]int64, len(h.hosts)+1)
+	for name, c := range h.hosts {
+		out[name] = c.snapshot()
+	}
+	h.mu.RUnlock()
+	if h.other.nonZero() {
+		out[otherStatsHost] = h.other.snapshot()
+	}
+	return out
+}
+
+func mergeHostStats(dst, src map[string]map[string]int64) {
+	keys := make([]string, 0, len(src))
+	for k := range src {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, host := range keys {
+		stats := src[host]
+		target := host
+		if target != otherStatsHost {
+			if _, exists := dst[target]; !exists {
+				n := len(dst)
+				if _, hasOther := dst[otherStatsHost]; hasOther {
+					n--
+				}
+				if n >= maxStatsHosts {
+					target = otherStatsHost
+				}
+			}
+		}
+		cur := dst[target]
+		if cur == nil {
+			cur = make(map[string]int64, len(stats))
+			dst[target] = cur
+		}
+		for k, v := range stats {
+			cur[k] += v
+		}
+	}
+}
+
+// countingReadCloser counts bytes read from a streamed request body without
+// buffering it.
+type countingReadCloser struct {
+	rc        io.ReadCloser
+	total     *atomic.Int64
+	reason    *atomic.Int64
+	hostBytes *atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		v := int64(n)
+		if c.total != nil {
+			c.total.Add(v)
+		}
+		if c.reason != nil {
+			c.reason.Add(v)
+		}
+		if c.hostBytes != nil {
+			c.hostBytes.Add(v)
+		}
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+func wrapPlainBody(r *http.Request, total, reason, hostBytes *atomic.Int64) {
+	if r.Body == nil || r.Body == http.NoBody || r.Header.Get("Upgrade") != "" {
+		return
+	}
+	r.Body = &countingReadCloser{rc: r.Body, total: total, reason: reason, hostBytes: hostBytes}
+}
+
 type counters struct {
 	framed, plain, retries, resets atomic.Int64
 	misdelivered, fallbacks, busy  atomic.Int64
 	original, sent, refBytes       atomic.Int64
+	plainBytes                     atomic.Int64
+	plainReason                    [plainReasonCount]atomic.Int64
+	plainReasonBytes               [plainReasonCount]atomic.Int64
 	// Encoder: zstd bodies framed, their compressed bytes, and those passed
 	// on as they came. Decoder: bodies compressed again for the origin.
 	zstd, zstdBytes, zstdPassed, zstdRestored atomic.Int64
@@ -162,6 +350,7 @@ type encoder struct {
 	// the front fall back to its own intercept list.
 	decoderDomains atomic.Pointer[domainList]
 	stats          counters
+	byHost         hostStats
 
 	// inflight may be shared by the encoders of several exits.
 	inflight *budget
@@ -201,6 +390,7 @@ type framedRequest struct {
 	lits     []digest
 	held     *share
 	known    *lru
+	host     *hostCounters
 	settled  sync.Once
 }
 
@@ -374,12 +564,54 @@ type errStatus int
 
 func (s errStatus) Error() string { return "status " + strconv.Itoa(int(s)) }
 
-func (e *encoder) eligible(r *http.Request) bool {
+func (e *encoder) skipReason(r *http.Request) plainReason {
+	if !e.healthy() {
+		return plainUnhealthy
+	}
+	if r.Header.Get("Upgrade") != "" {
+		return plainUpgrade
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch {
+		return plainMethod
+	}
+	if r.ContentLength < 0 {
+		return plainChunked
+	}
+	if r.ContentLength > e.maxBody {
+		return plainTooLarge
+	}
 	coding := requestCoding(r.Header)
-	return e.healthy() &&
-		(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) &&
-		r.ContentLength > minChunk && r.ContentLength <= e.maxBody &&
-		(coding == "" || coding == codingZstd && e.zstdOK.Load()) && r.Header.Get("Upgrade") == ""
+	if coding != "" && !(coding == codingZstd && e.zstdOK.Load()) {
+		return plainCoding
+	}
+	if r.ContentLength <= minChunk {
+		return plainSmall
+	}
+	return plainNone
+}
+
+func (e *encoder) eligible(r *http.Request) bool {
+	return e.skipReason(r) == plainNone
+}
+
+func (e *encoder) recordPlainStream(r *http.Request, reason plainReason) {
+	e.stats.plain.Add(1)
+	e.stats.plainReason[reason].Add(1)
+	hs := e.byHost.get(r.Host)
+	hs.plain.Add(1)
+	wrapPlainBody(r, &e.stats.plainBytes, &e.stats.plainReasonBytes[reason], &hs.plainBytes)
+}
+
+func (e *encoder) recordPlainBytes(r *http.Request, reason plainReason, n int64) {
+	e.stats.plain.Add(1)
+	e.stats.plainReason[reason].Add(1)
+	hs := e.byHost.get(r.Host)
+	hs.plain.Add(1)
+	if n > 0 {
+		e.stats.plainBytes.Add(n)
+		e.stats.plainReasonBytes[reason].Add(n)
+		hs.plainBytes.Add(n)
+	}
 }
 
 // budget bounds the bytes held by requests being framed or rebuilt.
@@ -526,8 +758,8 @@ func (r *releasingBody) dropLocked() {
 }
 
 func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !e.eligible(r) {
-		e.stats.plain.Add(1)
+	if reason := e.skipReason(r); reason != plainNone {
+		e.recordPlainStream(r, reason)
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
@@ -535,7 +767,7 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	held := e.inflight.takeWithin(r.Context(), 2*r.ContentLength+requestOverhead, e.inflightWait)
 	if held == nil {
 		e.stats.busy.Add(1)
-		e.stats.plain.Add(1)
+		e.recordPlainStream(r, plainBusy)
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
@@ -554,7 +786,7 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// holding no more than the body itself.
 			held.shrink(int64(len(raw)))
 			e.stats.zstdPassed.Add(1)
-			e.stats.plain.Add(1)
+			e.recordPlainBytes(r, plainZstdFail, int64(len(raw)))
 			r.Body = io.NopCloser(bytes.NewReader(raw))
 			e.proxy.ServeHTTP(w, r)
 			return
@@ -576,21 +808,27 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		e.known.settle(res.litHashes, false)
 		log.Printf("encode: %v; sending plain", err)
-		e.stats.plain.Add(1)
 		plain, err := plainCopy(r, framed)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		e.recordPlainBytes(r, plainEncodeErr, plain.ContentLength)
 		e.proxy.ServeHTTP(w, plain)
 		return
 	}
 	// Only the body, kept for resends, and the frame are still referenced.
 	held.shrink(int64(len(body) + len(framed.orig) + len(res.frame)))
+	hs := e.byHost.get(r.Host)
+	framed.host = hs
 	e.stats.framed.Add(1)
 	e.stats.original.Add(int64(len(body)))
 	e.stats.sent.Add(int64(len(res.frame)))
 	e.stats.refBytes.Add(int64(res.refBytes))
+	hs.framed.Add(1)
+	hs.originalBytes.Add(int64(len(body)))
+	hs.sentBytes.Add(int64(len(res.frame)))
+	hs.refBytes.Add(int64(res.refBytes))
 	framed.lits = res.litHashes
 	// Unanswered claims would keep their chunks from being referenced.
 	defer framed.settle(false)
@@ -650,25 +888,100 @@ func (e *encoder) send(base http.RoundTripper, req *http.Request, framed *framed
 		framed.settle(true)
 		return resp, nil
 	}
-	// The decoder lacks some chunks: forget them and resend the original body.
-	// It cached the frame's literals all the same, unless it was too busy to
-	// read the frame at all.
-	framed.settle(resp.Header.Get(hdrMissing) != "0")
+	// The decoder lacks some chunks: forget them and try one reframed retry
+	// before falling back to a plain resend. It cached the frame's literals
+	// all the same, unless it was too busy or over limit to read the frame.
+	readByDecoder := resp.Header.Get(hdrMissing) != "0"
+	framed.settle(readByDecoder)
 	hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
+	e.applyConflict(resp, hashes, readByDecoder)
+	e.learnEpoch(resp.Header.Get(hdrEpoch))
+	e.stats.retries.Add(1)
+	if !readByDecoder {
+		return e.resend(base, req, framed)
+	}
+	return e.reframe(base, req, framed)
+}
+
+func (e *encoder) applyConflict(resp *http.Response, hashes []byte, readByDecoder bool) {
 	if resp.Header.Get(hdrReset) != "" {
 		e.known.reset()
 		e.stats.resets.Add(1)
-	} else if resp.Header.Get(hdrMissing) != "0" {
+	} else if readByDecoder {
 		for i := 0; i+len(digest{}) <= len(hashes); i += len(digest{}) {
 			var d digest
 			copy(d[:], hashes[i:])
 			e.known.remove(d)
 		}
 	}
-	e.learnEpoch(resp.Header.Get(hdrEpoch))
-	e.stats.retries.Add(1)
-	return e.resend(base, req, framed)
+}
+
+// reframe builds and sends a single second frame after a 409 missing/reset so
+// that only the absent chunks travel as literals (and populate the decoder's
+// cache after a restart). Any failure or second 409 falls back to plainCopy.
+func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *framedRequest) (*http.Response, error) {
+	epoch := e.epoch.Load().(string)
+	if epoch == "" || framed.body == nil {
+		return e.resend(base, req, framed)
+	}
+	res, err := encodeFrame(framed.body, e.known, e.compress)
+	if err != nil {
+		e.known.settle(res.litHashes, false)
+		return e.resend(base, req, framed)
+	}
+	var settled sync.Once
+	settle := func(read bool) {
+		settled.Do(func() { e.known.settle(res.litHashes, read) })
+	}
+	defer settle(false)
+
+	e.stats.sent.Add(int64(len(res.frame)))
+	if framed.host != nil {
+		framed.host.sentBytes.Add(int64(len(res.frame)))
+	}
+	retryReq := req.Clone(req.Context())
+	retryReq.Body = &releasingBody{b: res.frame}
+	retryReq.ContentLength = int64(len(res.frame))
+	retryReq.GetBody = nil
+	if framed.coding != "" {
+		retryReq.Header.Set(hdrCoding, framed.coding)
+	}
+	retryReq.Header.Set(hdrFrame, "1")
+	retryReq.Header.Set(hdrLen, strconv.Itoa(len(framed.body)))
+	retryReq.Header.Set(hdrEpoch, epoch)
+
+	resp, err := base.RoundTrip(retryReq)
+	if err != nil {
+		if req.Context().Err() == nil {
+			e.pause("decoder request", err)
+		}
+		settle(false)
+		if e.origin != nil && req.Context().Err() == nil {
+			if direct, perr := plainCopy(req, framed); perr == nil {
+				e.stats.fallbacks.Add(1)
+				direct.URL.Scheme, direct.URL.Host = "https", req.Host
+				return e.origin.RoundTrip(direct)
+			}
+		}
+		return resp, err
+	}
+	if resp.Header.Get(hdrEpoch) == "" {
+		settle(false)
+		return e.misdelivered(base, req, framed, resp)
+	}
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get(hdrMissing) != "" {
+		readByDecoder := resp.Header.Get(hdrMissing) != "0"
+		settle(readByDecoder)
+		hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		e.applyConflict(resp, hashes, readByDecoder)
+		e.learnEpoch(resp.Header.Get(hdrEpoch))
+		e.stats.retries.Add(1)
+		return e.resend(base, req, framed)
+	}
+	settle(true)
+	return resp, nil
 }
 
 // misdelivered handles a frame answered without a decoder epoch. A 4xx means
@@ -753,9 +1066,19 @@ func (e *encoder) snapshot() map[string]any {
 	if sent > 0 {
 		ratio = float64(orig) / float64(sent)
 	}
+	plainReasons := map[string]int64{}
+	for i := plainReason(1); i < plainReasonCount; i++ {
+		if n := e.stats.plainReason[i].Load(); n > 0 {
+			plainReasons[plainReasonNames[i]] = n
+		}
+	}
 	snap := map[string]any{
 		"role": "encode", "epoch": e.epoch.Load(), "framed": e.stats.framed.Load(), "plain": e.stats.plain.Load(),
-		"retries": e.stats.retries.Load(), "resets": e.stats.resets.Load(), "misdelivered": e.stats.misdelivered.Load(),
+		"plain_bytes": e.stats.plainBytes.Load(), "plain_reasons": plainReasons,
+		"plain_chunked_bytes":   e.stats.plainReasonBytes[plainChunked].Load(),
+		"plain_coding_bytes":    e.stats.plainReasonBytes[plainCoding].Load(),
+		"plain_too_large_bytes": e.stats.plainReasonBytes[plainTooLarge].Load(),
+		"retries":               e.stats.retries.Load(), "resets": e.stats.resets.Load(), "misdelivered": e.stats.misdelivered.Load(),
 		"fallbacks": e.stats.fallbacks.Load(), "busy": e.stats.busy.Load(), "inflight_bytes": e.inflight.used.Load(),
 		"original_bytes": orig, "sent_bytes": sent, "ref_bytes": e.stats.refBytes.Load(), "ratio": ratio,
 		"index_entries": entries, "index_bytes": used,
@@ -763,6 +1086,7 @@ func (e *encoder) snapshot() map[string]any {
 		// those passed on undecoded; zstd_ok while the decoder restores zstd.
 		"zstd": e.stats.zstd.Load(), "zstd_bytes": e.stats.zstdBytes.Load(),
 		"zstd_passed": e.stats.zstdPassed.Load(), "zstd_ok": e.zstdOK.Load(),
+		"by_host": e.byHost.snapshot(),
 	}
 	if e.images != nil {
 		snap["images"] = e.images.snapshot()
@@ -773,14 +1097,16 @@ func (e *encoder) snapshot() map[string]any {
 // ---- decoder (LAN side) --------------------------------------------------
 
 type decoder struct {
-	cache    *lru
-	inflight budget
-	maxFrame int64
-	maxBody  int64
-	epoch    string
-	proxy    *httputil.ReverseProxy
-	stats    counters
-	misses   atomic.Int64
+	cache        *lru
+	inflight     budget
+	inflightWait time.Duration
+	maxFrame     int64
+	maxBody      int64
+	epoch        string
+	proxy        *httputil.ReverseProxy
+	stats        counters
+	byHost       hostStats
+	misses       atomic.Int64
 	// hosts, if set, are the only origins requests may name; domains keeps
 	// the same list, which -domains-file may replace on SIGHUP.
 	hosts   domainList
@@ -823,7 +1149,13 @@ func newDecoderServer(d *decoder) *http.Server {
 func newDecoder(upstream route, cacheBytes, maxBody int64) *decoder {
 	var b [8]byte
 	rand.Read(b[:])
-	d := &decoder{cache: newLRU(cacheBytes), maxBody: maxBody, maxFrame: maxBody + maxBody/8 + 4096, epoch: hex.EncodeToString(b[:])}
+	d := &decoder{
+		cache:        newLRU(cacheBytes),
+		inflightWait: 2 * time.Second,
+		maxBody:      maxBody,
+		maxFrame:     maxBody + maxBody/8 + 4096,
+		epoch:        hex.EncodeToString(b[:]),
+	}
 	d.routes = upstream.table
 	d.proxy = newProxy(upstream)
 	d.proxy.ModifyResponse = func(resp *http.Response) error {
@@ -904,6 +1236,9 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get(hdrFrame) != "1" {
 		d.stats.plain.Add(1)
+		hs := d.byHost.get(r.Host)
+		hs.plain.Add(1)
+		wrapPlainBody(r, &d.stats.plainBytes, nil, &hs.plainBytes)
 		r.Header.Del(hdrCoding)
 		d.forward(w, r)
 		return
@@ -914,7 +1249,7 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Not a frame this decoder takes (its -max-body-mib may be below
 		// the encoder's).
 		d.stats.tooLarge.Add(1)
-	} else if held = d.inflight.take(r.ContentLength + int64(want) + requestOverhead); held == nil {
+	} else if held = d.inflight.takeWithin(r.Context(), r.ContentLength+int64(want)+requestOverhead, d.inflightWait); held == nil {
 		d.stats.busy.Add(1)
 	}
 	if held == nil {
@@ -950,9 +1285,13 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	hs := d.byHost.get(r.Host)
 	d.stats.framed.Add(1)
 	d.stats.original.Add(int64(len(body)))
 	d.stats.sent.Add(int64(len(frame)))
+	hs.framed.Add(1)
+	hs.originalBytes.Add(int64(len(body)))
+	hs.sentBytes.Add(int64(len(frame)))
 	switch coding := r.Header.Get(hdrCoding); coding {
 	case "":
 	case codingZstd:
@@ -976,9 +1315,11 @@ func (d *decoder) snapshot() map[string]any {
 	entries, used := d.cache.stats()
 	return map[string]any{
 		"role": "decode", "epoch": d.epoch, "framed": d.stats.framed.Load(), "plain": d.stats.plain.Load(),
+		"plain_bytes":  d.stats.plainBytes.Load(),
 		"missing_refs": d.misses.Load(), "busy": d.stats.busy.Load(), "inflight_bytes": d.inflight.used.Load(),
 		"original_bytes": d.stats.original.Load(), "frame_bytes": d.stats.sent.Load(),
 		"cache_entries": entries, "cache_bytes": used, "zstd_restored": d.stats.zstdRestored.Load(),
 		"too_large": d.stats.tooLarge.Load(),
+		"by_host":   d.byHost.snapshot(),
 	}
 }

@@ -143,9 +143,9 @@ func TestZstdResendAfterDecoderLossCarriesTheClientsBytes(t *testing.T) {
 	c := newReverseChain(t)
 	images := []string{image(300 << 10), image(300 << 10)}
 	c.postCoded(t, zstdBody(t, conversation(1, images)), "zstd")
-	// The decoder forgets everything: the next frame refers to chunks it
-	// lacks, and the encoder resends the body plain.
-	c.dec.cache = newLRU(64 << 20)
+	// A busy decoder refuses the frame without reading it (hdrMissing=0), so
+	// the encoder falls back to a plain resend carrying the client's own bytes.
+	c.dec.inflight.limit = 1
 	raw := zstdBody(t, conversation(2, images))
 	if code := c.postCoded(t, raw, "zstd"); code != 200 {
 		t.Fatalf("status %d", code)
@@ -155,6 +155,21 @@ func TestZstdResendAfterDecoderLossCarriesTheClientsBytes(t *testing.T) {
 	}
 	if !bytes.Equal(c.a.last(), raw) || c.a.lastHeader().Get("Content-Encoding") != codingZstd {
 		t.Fatal("an unrewritten resend must carry the client's own zstd bytes")
+	}
+}
+
+func TestZstdEncoderCompressesBase64(t *testing.T) {
+	plain := []byte(image(256 << 10))
+	encoded := encodeZstd(plain)
+	// Base64 uses 64 symbols (6 bits/byte), so Huffman entropy coding compresses
+	// random base64 to ~75% of its size; without AllLitEntropyCompression
+	// SpeedFastest emits ~100% raw blocks.
+	if len(encoded) >= len(plain)*85/100 {
+		t.Fatalf("encodeZstd compressed %d base64 bytes to %d (%.1f%%), expected <85%%",
+			len(plain), len(encoded), 100*float64(len(encoded))/float64(len(plain)))
+	}
+	if !bytes.Equal(unzstd(t, encoded), plain) {
+		t.Fatal("decoded base64 does not match input")
 	}
 }
 

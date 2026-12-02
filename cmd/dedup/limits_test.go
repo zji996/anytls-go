@@ -209,3 +209,44 @@ func TestBudgetWaitsForRelease(t *testing.T) {
 		t.Fatalf("budget leaked %d", b.used.Load())
 	}
 }
+
+func TestDecoderInflightWaitsForRelease(t *testing.T) {
+	c := newChain(t, 64<<20)
+	body := conversation(1, []string{image(300 << 10)})
+	// Allow one frame at a time, plus overhead.
+	c.dec.inflight.limit = int64(len(body))*2 + requestOverhead + 64<<10
+	c.dec.inflightWait = time.Second
+
+	blocker := c.dec.inflight.take(c.dec.inflight.limit - 1024)
+	if blocker == nil {
+		t.Fatal("failed to reserve blocker share")
+	}
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		blocker.free()
+	}()
+
+	c.post(t, body)
+	if busy := c.dec.snapshot()["busy"].(int64); busy != 0 {
+		t.Fatalf("decoder reported busy %d times, want 0 after waiting", busy)
+	}
+	if retries := c.enc.snapshot()["retries"].(int64); retries != 0 {
+		t.Fatalf("encoder retried %d times, want 0", retries)
+	}
+	if framed := c.dec.snapshot()["framed"].(int64); framed != 1 {
+		t.Fatalf("decoder framed %d, want 1", framed)
+	}
+
+	// When the budget stays occupied longer than inflightWait, the decoder
+	// responds 409 busy and the encoder falls back to a plain resend.
+	c.dec.inflightWait = 30 * time.Millisecond
+	blocker2 := c.dec.inflight.take(c.dec.inflight.limit - 1024)
+	defer blocker2.free()
+	c.post(t, body)
+	if busy := c.dec.snapshot()["busy"].(int64); busy != 1 {
+		t.Fatalf("decoder busy %d, want 1 after wait timeout", busy)
+	}
+	if retries := c.enc.snapshot()["retries"].(int64); retries != 1 {
+		t.Fatalf("encoder retries %d, want 1", retries)
+	}
+}

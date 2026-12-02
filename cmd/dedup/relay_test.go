@@ -538,3 +538,311 @@ func TestAnsweredFramesAreReferenced(t *testing.T) {
 		t.Fatalf("second turn did not reference the first: %v", s)
 	}
 }
+
+// Single-chunk eviction triggers 409; the encoder reframes once sending only
+// the evicted chunk as a literal (a small X-Edge-Dedup: 1 frame, not a full
+// plain body) and settles the new literal so the next turn hits 100% cache.
+func TestEvictedSingleChunkReframesSmall(t *testing.T) {
+	c := newChain(t, 64<<20)
+	body := conversation(2, []string{image(300 << 10), image(300 << 10)})
+	c.post(t, body)
+
+	// Evict exactly one chunk from the decoder cache.
+	pieces := chunks(body)
+	if len(pieces) < 4 {
+		t.Fatalf("expected many chunks, got %d", len(pieces))
+	}
+	evicted := sha(pieces[len(pieces)/2])
+	c.dec.cache.remove(evicted)
+
+	type decReq struct {
+		framed bool
+		cl     int64
+	}
+	var mu sync.Mutex
+	var seen []decReq
+	c.decSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, decReq{framed: r.Header.Get(hdrFrame) == "1", cl: r.ContentLength})
+		mu.Unlock()
+		c.dec.ServeHTTP(w, r)
+	})
+
+	c.post(t, body)
+
+	mu.Lock()
+	got := append([]decReq(nil), seen...)
+	seen = nil
+	mu.Unlock()
+
+	if len(got) != 2 {
+		t.Fatalf("decoder saw %d requests, want 2 (409 + reframe): %+v", len(got), got)
+	}
+	if !got[0].framed || !got[1].framed {
+		t.Fatalf("both attempts must be framed (X-Edge-Dedup: 1), got %+v", got)
+	}
+	if got[1].cl >= int64(len(body))/4 {
+		t.Fatalf("reframed body was %d bytes (full body %d); expected only the missing chunk", got[1].cl, len(body))
+	}
+	s := c.enc.snapshot()
+	if s["retries"].(int64) != 1 || s["framed"].(int64) != 2 || s["original_bytes"].(int64) != 2*int64(len(body)) {
+		t.Fatalf("unexpected stats after single-chunk reframe: %v", s)
+	}
+
+	// Next request with the same body must hit 100% cache without any retry,
+	// proving the reframed literal was settled as held (not stuck pending).
+	c.post(t, body)
+	mu.Lock()
+	got3 := append([]decReq(nil), seen...)
+	mu.Unlock()
+	if len(got3) != 1 || !got3[0].framed || got3[0].cl >= int64(len(body))/10 {
+		t.Fatalf("third request should be a single tiny frame, got %+v", got3)
+	}
+	if c.enc.snapshot()["retries"].(int64) != 1 {
+		t.Fatalf("third request triggered unexpected retry: %v", c.enc.snapshot())
+	}
+}
+
+// After a decoder restart (hdrReset), the encoder reframes into the fresh
+// decoder's cache immediately so the very next request hits 100% cache.
+func TestDecoderRestartReframeWarmsNewCache(t *testing.T) {
+	c := newChain(t, 64<<20)
+	images := []string{image(300 << 10), image(300 << 10)}
+	c.post(t, conversation(1, images))
+
+	fresh := newDecoder(direct(t, c.origSrv.URL), 64<<20, 64<<20)
+	type decReq struct {
+		framed bool
+		cl     int64
+	}
+	var mu sync.Mutex
+	var seen []decReq
+	c.decSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, decReq{framed: r.Header.Get(hdrFrame) == "1", cl: r.ContentLength})
+		mu.Unlock()
+		fresh.ServeHTTP(w, r)
+	})
+
+	body2 := conversation(2, images)
+	c.post(t, body2)
+
+	mu.Lock()
+	afterRestart := append([]decReq(nil), seen...)
+	seen = nil
+	mu.Unlock()
+
+	if len(afterRestart) != 2 || !afterRestart[0].framed || !afterRestart[1].framed {
+		t.Fatalf("want 2 framed attempts on restart (409 reset + reframe), got %+v", afterRestart)
+	}
+	if fresh.snapshot()["framed"].(int64) != 1 || fresh.snapshot()["plain"].(int64) != 0 {
+		t.Fatalf("fresh decoder should have accepted the reframed request: %v", fresh.snapshot())
+	}
+
+	// Next turn with the same content hits the newly warmed cache immediately.
+	retriesBefore := c.enc.snapshot()["retries"].(int64)
+	c.post(t, body2)
+	mu.Lock()
+	nextSeen := append([]decReq(nil), seen...)
+	mu.Unlock()
+	if len(nextSeen) != 1 || !nextSeen[0].framed || nextSeen[0].cl >= int64(len(body2))/10 {
+		t.Fatalf("request after restart reframe should be 1 tiny frame, got %+v", nextSeen)
+	}
+	if c.enc.snapshot()["retries"].(int64) != retriesBefore {
+		t.Fatalf("unexpected retry after warmed cache: %v", c.enc.snapshot())
+	}
+}
+
+// If the reframed attempt still receives 409, the encoder falls back to plain
+// once instead of looping.
+func TestSecondConflictFallsBackToPlain(t *testing.T) {
+	c := newChain(t, 64<<20)
+	body := conversation(1, []string{image(200 << 10)})
+	c.post(t, body)
+
+	var attempts atomic.Int64
+	var lastWasPlain atomic.Bool
+	c.decSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if r.Header.Get(hdrFrame) == "1" && n <= 2 {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set(hdrEpoch, c.dec.epoch)
+			w.Header().Set(hdrMissing, "1")
+			w.WriteHeader(http.StatusConflict)
+			var bogus digest
+			bogus[0] = byte(n)
+			w.Write(bogus[:])
+			return
+		}
+		lastWasPlain.Store(r.Header.Get(hdrFrame) != "1")
+		c.dec.ServeHTTP(w, r)
+	})
+
+	c.post(t, body)
+	if attempts.Load() != 3 || !lastWasPlain.Load() {
+		t.Fatalf("attempts=%d lastWasPlain=%v, want 3 attempts ending with plain fallback", attempts.Load(), lastWasPlain.Load())
+	}
+}
+
+func TestPlainReasonBreakdownAndBytes(t *testing.T) {
+	o := &origin{}
+	origSrv := httptest.NewServer(o)
+	defer origSrv.Close()
+	dec := newDecoder(direct(t, origSrv.URL), 64<<20, 64<<20)
+	decSrv := httptest.NewServer(dec)
+	defer decSrv.Close()
+	enc := newEncoder(direct(t, decSrv.URL), 32<<20, 16<<10) // 16 KiB maxBody
+	encSrv := httptest.NewServer(enc)
+	defer encSrv.Close()
+
+	doReq := func(req *http.Request) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s: status %d", req.Method, req.URL.Path, resp.StatusCode)
+		}
+	}
+
+	// 1. unhealthy (before epoch learned): POST with body
+	unhealthyBody := bytes.Repeat([]byte("u"), 3000)
+	req, _ := http.NewRequest(http.MethodPost, encSrv.URL+"/unhealthy", bytes.NewReader(unhealthyBody))
+	req.Host = "a.example"
+	doReq(req)
+	// Decoder answered with hdrEpoch, so encoder is now healthy.
+	if !enc.healthy() {
+		t.Fatal("encoder should now be healthy")
+	}
+	enc.zstdOK.Store(true)
+
+	// 2. method (GET)
+	req, _ = http.NewRequest(http.MethodGet, encSrv.URL+"/v1/models", nil)
+	req.Host = "a.example"
+	doReq(req)
+
+	// 3. small (POST <= minChunk)
+	smallBody := []byte(`{"small":1}`)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/small", bytes.NewReader(smallBody))
+	req.Host = "a.example"
+	doReq(req)
+
+	// 4. chunked (ContentLength == -1)
+	chunkedBody := bytes.Repeat([]byte("c"), 5000)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/chunked", io.NopCloser(bytes.NewReader(chunkedBody)))
+	req.ContentLength = -1
+	req.Host = "a.example"
+	doReq(req)
+
+	// 5. coding (Content-Encoding: gzip)
+	codingBody := bytes.Repeat([]byte("g"), 4000)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/coding", bytes.NewReader(codingBody))
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Host = "a.example"
+	doReq(req)
+
+	// 6. too_large (> 16 KiB maxBody)
+	largeBody := bytes.Repeat([]byte("L"), 20<<10)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/large", bytes.NewReader(largeBody))
+	req.Host = "a.example"
+	doReq(req)
+
+	// 7. zstd_fail (invalid zstd bytes)
+	badZstd := bytes.Repeat([]byte("not-zstd"), 500)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/badzstd", bytes.NewReader(badZstd))
+	req.Header.Set("Content-Encoding", "zstd")
+	req.Host = "a.example"
+	doReq(req)
+
+	// 8. busy (inflight limit 1)
+	enc.inflight = &budget{limit: 1}
+	busyBody := bytes.Repeat([]byte("b"), 4096)
+	req, _ = http.NewRequest(http.MethodPost, encSrv.URL+"/busy", bytes.NewReader(busyBody))
+	req.Host = "a.example"
+	doReq(req)
+	enc.inflight = &budget{}
+
+	// 9. upgrade (WebSocket GET)
+	conn, err := net.Dial("tcp", encSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprint(conn, "GET /ws HTTP/1.1\r\nHost: a.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("ws upgrade: resp=%v err=%v", resp, err)
+	}
+	conn.Close()
+
+	s := enc.snapshot()
+	reasons := s["plain_reasons"].(map[string]int64)
+	for _, want := range []string{"unhealthy", "method", "small", "chunked", "coding", "too_large", "zstd_fail", "busy", "upgrade"} {
+		if reasons[want] != 1 {
+			t.Fatalf("plain_reasons[%q] = %d, want 1 (all: %v)", want, reasons[want], reasons)
+		}
+	}
+	if got := s["plain_chunked_bytes"].(int64); got != int64(len(chunkedBody)) {
+		t.Fatalf("plain_chunked_bytes = %d, want %d", got, len(chunkedBody))
+	}
+	if got := s["plain_coding_bytes"].(int64); got != int64(len(codingBody)) {
+		t.Fatalf("plain_coding_bytes = %d, want %d", got, len(codingBody))
+	}
+	if got := s["plain_too_large_bytes"].(int64); got != int64(len(largeBody)) {
+		t.Fatalf("plain_too_large_bytes = %d, want %d", got, len(largeBody))
+	}
+	wantPlainBytes := int64(len(unhealthyBody) + len(smallBody) + len(chunkedBody) + len(codingBody) + len(largeBody) + len(badZstd) + len(busyBody))
+	if got := s["plain_bytes"].(int64); got != wantPlainBytes {
+		t.Fatalf("plain_bytes = %d, want %d", got, wantPlainBytes)
+	}
+	if ds := dec.snapshot(); ds["plain_bytes"].(int64) != wantPlainBytes {
+		t.Fatalf("decoder plain_bytes = %d, want %d", ds["plain_bytes"].(int64), wantPlainBytes)
+	}
+}
+
+func TestByHostStatsBoundedAndNormalized(t *testing.T) {
+	c := newChain(t, 64<<20)
+	// Host normalization: uppercase, port, trailing dot all map to "api.example.com".
+	body := conversation(1, []string{image(100 << 10)})
+	for _, h := range []string{"API.Example.COM:443", "api.example.com.", "api.example.com"} {
+		req, _ := http.NewRequest(http.MethodPost, c.encSrv.URL+"/v1/responses", bytes.NewReader(body))
+		req.Host = h
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	encByHost := c.enc.snapshot()["by_host"].(map[string]map[string]int64)
+	if got := encByHost["api.example.com"]["framed"]; got != 3 {
+		t.Fatalf("encoder api.example.com framed = %d, want 3 (by_host=%v)", got, encByHost)
+	}
+	if encByHost["api.example.com"]["ref_bytes"] == 0 || encByHost["api.example.com"]["original_bytes"] != 3*int64(len(body)) {
+		t.Fatalf("encoder api.example.com counters wrong: %v", encByHost["api.example.com"])
+	}
+	decByHost := c.dec.snapshot()["by_host"].(map[string]map[string]int64)
+	if got := decByHost["api.example.com"]["framed"]; got != 3 {
+		t.Fatalf("decoder api.example.com framed = %d, want 3 (by_host=%v)", got, decByHost)
+	}
+
+	// Overflow beyond maxStatsHosts (64) folds into "_other".
+	var hs hostStats
+	for i := 0; i < maxStatsHosts+20; i++ {
+		hc := hs.get(fmt.Sprintf("Host-%03d.Example.:443", i))
+		hc.plain.Add(1)
+		hc.plainBytes.Add(10)
+	}
+	snap := hs.snapshot()
+	if len(snap) != maxStatsHosts+1 {
+		t.Fatalf("hostStats has %d buckets, want %d (%d + _other)", len(snap), maxStatsHosts+1, maxStatsHosts)
+	}
+	if other := snap[otherStatsHost]; other["plain"] != 20 || other["plain_bytes"] != 200 {
+		t.Fatalf("_other bucket = %v, want plain=20 plain_bytes=200", other)
+	}
+}
