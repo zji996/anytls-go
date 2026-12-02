@@ -57,6 +57,20 @@ func pngHeaderSize(b64 []byte) (width, height int64, err error) {
 	return width, height, nil
 }
 
+// imageFallbackPixelsPerByte estimates pixels when a payload lacks a valid PNG
+// IHDR (malformed input or synthetic test payloads): about 2 MP for a 500 KiB
+// base64 screenshot.
+const imageFallbackPixelsPerByte = 4
+
+// imagePixels returns the pixel count from the PNG IHDR, falling back to a
+// byte-based estimate when the header cannot be parsed. Always >= 1.
+func imagePixels(b64 []byte) int64 {
+	if w, h, err := pngHeaderSize(b64); err == nil {
+		return w * h
+	}
+	return max(int64(len(b64))*imageFallbackPixelsPerByte, 1)
+}
+
 func imageDecodeEstimate(b64 []byte) int64 {
 	w, h, err := pngHeaderSize(b64)
 	if err != nil {

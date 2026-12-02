@@ -139,6 +139,12 @@ func dimensionURL(w, h uint32) string {
 	return "data:image/png;base64," + string(headerPayload(w, h)) + strings.Repeat("A", imageMinB64)
 }
 
+func sizedDimensionURL(w, h uint32, b64Bytes int, fill byte) string {
+	hdr := headerPayload(w, h)
+	pad := max(b64Bytes-len(hdr), 0)
+	return "data:image/png;base64," + string(hdr) + strings.Repeat(string(fill), pad)
+}
+
 func TestImageTooLargeStaysPNG(t *testing.T) {
 	for _, mode := range []string{imagesShadow, imagesWebp} {
 		t.Run(mode, func(t *testing.T) {
@@ -199,5 +205,75 @@ func TestImageWorkersShareDecodeBudget(t *testing.T) {
 	s.decodeBudget.mu.Unlock()
 	if used != 0 {
 		t.Fatalf("workers leaked %d decode bytes", used)
+	}
+}
+
+func TestImagePixelsFallback(t *testing.T) {
+	if got := imagePixels(headerPayload(3840, 2160)); got != 3840*2160 {
+		t.Fatalf("valid IHDR: got %d pixels, want %d", got, 3840*2160)
+	}
+	if got := imagePixels(nil); got != 1 {
+		t.Fatalf("empty payload: got %d pixels, want 1", got)
+	}
+	malformed := bytes.Repeat([]byte("A"), 1024)
+	if got := imagePixels(malformed); got != 1024*imageFallbackPixelsPerByte {
+		t.Fatalf("malformed payload: got %d pixels, want %d", got, 1024*imageFallbackPixelsPerByte)
+	}
+}
+
+func TestImagePixelRatePreventsFalseShedAfter4K(t *testing.T) {
+	// A compact 4K screenshot (350 KiB, 8.3 MP) takes ~350 ms; under a byte-rate
+	// model that drags rate to ~1 MiB/s and causes a following 2.4 MiB 1080p
+	// screenshot (2.1 MP) to be falsely shed against a 1 s wait. Under a pixel-rate
+	// model, 8.3 MP / 0.35 s ≈ 23.7 MP/s keeps 1080p well inside the wait.
+	var calls atomic.Int64
+	s := webpStage(1, time.Second, func(b64 []byte) ([]byte, error) {
+		calls.Add(1)
+		w, h, _ := pngHeaderSize(b64)
+		if w*h >= 8_000_000 {
+			time.Sleep(350 * time.Millisecond)
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
+		return bytes.Clone(b64[:len(b64)/4]), nil
+	})
+
+	// 4K solid-color terminal screenshot: small byte count, high pixel count.
+	small4K := sizedDimensionURL(3840, 2160, 350<<10, 'A')
+	got4K := s.process(context.Background(), conversation(1, []string{small4K}))
+	if imgs := findDataImages(got4K); len(imgs) != 1 || imgs[0].mime != "webp" {
+		t.Fatalf("4K image should transcode, got %+v (stats=%v)", imgs, s.snapshot())
+	}
+
+	// Rich 1080p screenshot: large byte count (2.4 MiB), quarter the pixels.
+	large1080p := sizedDimensionURL(1920, 1080, 2400<<10, 'B')
+	got1080p := s.process(context.Background(), conversation(1, []string{large1080p}))
+	if imgs := findDataImages(got1080p); len(imgs) != 1 || imgs[0].mime != "webp" {
+		t.Fatalf("1080p image was falsely shed after 4K: imgs=%+v stats=%v", imgs, s.snapshot())
+	}
+
+	snap := s.snapshot()
+	if snap["shed"] != int64(0) || snap["replaced"] != int64(2) || calls.Load() != 2 {
+		t.Fatalf("unexpected stats: calls=%d snap=%v", calls.Load(), snap)
+	}
+	if mpix, ok := snap["rate_mpix_s"].(float64); !ok || mpix <= 0 {
+		t.Fatalf("rate_mpix_s missing or non-positive: %v", snap["rate_mpix_s"])
+	}
+	if kib, ok := snap["rate_kib_s"].(float64); !ok || kib <= 0 {
+		t.Fatalf("rate_kib_s missing or non-positive: %v", snap["rate_kib_s"])
+	}
+
+	// Conversely, a high-pixel image that genuinely cannot finish within a tight
+	// wait must still be shed even if its base64 size is small.
+	var shedCalls atomic.Int64
+	tight := webpStage(1, 500*time.Millisecond, halfTranscoder(&shedCalls))
+	// 12 MP at default 10 MP/s takes 1.2 s > 500 ms.
+	tiny12MP := sizedDimensionURL(4000, 3000, 100<<10, 'C')
+	body12MP := conversation(1, []string{tiny12MP})
+	if got := tight.process(context.Background(), body12MP); !bytes.Equal(got, body12MP) {
+		t.Fatal("12 MP image should have been shed under 500 ms wait")
+	}
+	if shedCalls.Load() != 0 || tight.snapshot()["shed"] != int64(1) {
+		t.Fatalf("expected 1 shed and 0 transcode calls: calls=%d stats=%v", shedCalls.Load(), tight.snapshot())
 	}
 }

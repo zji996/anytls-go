@@ -357,10 +357,10 @@ func TestWebpCallsOffLateJobsStillQueued(t *testing.T) {
 		t.Fatal("late images must go out unchanged")
 	}
 	s.mu.Lock()
-	queued, pending := s.queued, len(s.pending)
+	queued, queuedPixels, pending := s.queued, s.queuedPixels, len(s.pending)
 	s.mu.Unlock()
-	if queued != 0 || pending != 0 {
-		t.Fatalf("after the deadline: %d bytes queued, %d pending; want none", queued, pending)
+	if queued != 0 || queuedPixels != 0 || pending != 0 {
+		t.Fatalf("after the deadline: %d bytes, %d pixels queued, %d pending; want none", queued, queuedPixels, pending)
 	}
 	close(release)
 	// The worker finishes the first image and skips the called-off second.
@@ -454,5 +454,41 @@ func TestImageLRUKeepsWithinItsBytes(t *testing.T) {
 	l.put([32]byte{4}, imageResult{size: 100})
 	if l.used != 2*(imageEntryBytes+100)+imageEntryBytes {
 		t.Fatalf("replacing an entry must account its new size: %d", l.used)
+	}
+}
+
+func TestImageSpliceExactCapacity(t *testing.T) {
+	// Shrink every PNG to 1/10th so cap(out) vs len(body) is starkly different.
+	s := webpStage(2, 2*time.Second, func(b64 []byte) ([]byte, error) {
+		return bytes.Clone(b64[:len(b64)/10]), nil
+	})
+	a, b, c := image(500<<10), image(600<<10), image(700<<10)
+	jpeg := strings.Replace(image(100<<10), "image/png", "image/jpeg", 1)
+	body := conversation(4, []string{a, jpeg, b, c})
+	got := s.process(context.Background(), body)
+
+	if cap(got) != len(got) {
+		t.Fatalf("splice allocated spare capacity: len=%d cap=%d (orig len=%d)", len(got), cap(got), len(body))
+	}
+	if len(got) >= len(body)/3 {
+		t.Fatalf("spliced body not shrunk as expected: got %d bytes from %d", len(got), len(body))
+	}
+	wantImg := func(dataURL string) string {
+		b64 := strings.TrimPrefix(dataURL, "data:image/png;base64,")
+		return "data:image/webp;base64," + b64[:len(b64)/10]
+	}
+	want := conversation(4, []string{wantImg(a), jpeg, wantImg(b), wantImg(c)})
+	if !bytes.Equal(got, want) {
+		t.Fatal("spliced body bytes do not match expected WebP replacements")
+	}
+
+	// When nothing is replaced (kept), splice must return the original slice.
+	keepStage := webpStage(1, 2*time.Second, func(b64 []byte) ([]byte, error) {
+		return b64[:len(b64)*9/10], nil
+	})
+	keptBody := conversation(1, []string{image(100 << 10)})
+	keptOut := keepStage.process(context.Background(), keptBody)
+	if &keptOut[0] != &keptBody[0] {
+		t.Fatal("splice allocated a copy when no image was replaced")
 	}
 }

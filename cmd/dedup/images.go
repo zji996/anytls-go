@@ -54,9 +54,9 @@ const imageCacheMiB = 128
 // mode, which keeps no WebP, it bounds the cache to 64Ki entries.
 const imageEntryBytes = 160
 
-// imageStartRate is the transcode speed assumed until one is measured, in
-// base64 bytes a second a worker: about 0.5 s for a 530 KiB screenshot.
-const imageStartRate = 1 << 20
+// imageStartPixelRate is the transcode speed assumed until one is measured, in
+// pixels a second a worker: about 0.2 s for a 1080p screenshot.
+const imageStartPixelRate = 10e6
 
 // imageKeepRatio is how small the WebP must be, relative to the PNG, to be
 // worth swapping in: a lossy copy of an image that barely shrinks is no gain.
@@ -134,8 +134,9 @@ type imageResult struct {
 }
 
 type imageJob struct {
-	key [32]byte
-	b64 []byte
+	key    [32]byte
+	b64    []byte
+	pixels int64
 	// done is closed once the result is in the cache, or the job is called
 	// off. Under mu: started once a worker took it, cancelled once called off.
 	done               chan struct{}
@@ -152,12 +153,13 @@ type imageStage struct {
 	stats            imageCounters
 	decodeBudget     imageDecodeBudget
 
-	mu         sync.Mutex
-	cache      *imageLRU // sha256 of the payload -> result
-	pending    map[[32]byte]*imageJob
-	queued     int // bytes of the payloads in jobs not yet started
-	queueLimit int
-	rate       float64 // base64 bytes a second a worker, smoothed
+	mu           sync.Mutex
+	cache        *imageLRU // sha256 of the payload -> result
+	pending      map[[32]byte]*imageJob
+	queued       int   // bytes of the payloads in jobs not yet started
+	queuedPixels int64 // pixels of the payloads in jobs not yet started
+	queueLimit   int
+	rate         float64 // pixels a second a worker, smoothed
 }
 
 type imageConfig struct {
@@ -180,7 +182,7 @@ func newImageStage(c imageConfig, transcode transcodeFunc) *imageStage {
 		cache:        newImageLRU(c.cacheBytes),
 		pending:      make(map[[32]byte]*imageJob),
 		queueLimit:   c.queueBytes,
-		rate:         imageStartRate,
+		rate:         imageStartPixelRate,
 		decodeBudget: imageDecodeBudget{limit: imageDecodeBudgetMiB << 20},
 	}
 	for range c.workers {
@@ -228,11 +230,11 @@ func (s *imageStage) countKnown(b64 []byte, r imageResult) {
 
 // enqueueLocked queues a transcode of b64, or returns nil when the queue is
 // full.
-func (s *imageStage) enqueueLocked(key [32]byte, b64 []byte) *imageJob {
+func (s *imageStage) enqueueLocked(key [32]byte, b64 []byte, pixels int64) *imageJob {
 	if s.queued+len(b64) > s.queueLimit {
 		return nil
 	}
-	job := &imageJob{key: key, b64: bytes.Clone(b64), done: make(chan struct{})}
+	job := &imageJob{key: key, b64: bytes.Clone(b64), pixels: pixels, done: make(chan struct{})}
 	select {
 	case s.jobs <- job:
 	default:
@@ -240,6 +242,7 @@ func (s *imageStage) enqueueLocked(key [32]byte, b64 []byte) *imageJob {
 	}
 	s.pending[key] = job
 	s.queued += len(b64)
+	s.queuedPixels += pixels
 	return job
 }
 
@@ -250,7 +253,7 @@ func (s *imageStage) observe(body []byte) {
 		key := sha256.Sum256(b64)
 		s.mu.Lock()
 		r, ok := s.cache.get(key)
-		if !ok && s.pending[key] == nil && !s.settleTooLargeLocked(key, b64) && s.enqueueLocked(key, b64) == nil {
+		if !ok && s.pending[key] == nil && !s.settleTooLargeLocked(key, b64) && s.enqueueLocked(key, b64, imagePixels(b64)) == nil {
 			s.stats.busy.Add(1)
 		}
 		s.mu.Unlock()
@@ -260,14 +263,17 @@ func (s *imageStage) observe(body []byte) {
 	}
 }
 
-// finishesInTimeLocked reports whether a new job of n bytes would be done within
+// finishesInTimeLocked reports whether a new job of pixels would be done within
 // left: the queue ahead is shared among the workers, the job itself is not.
 // The measured per-worker rate includes budget waits and CPU contention, so
 // oversubscribing cores does not multiply a fixed single-core throughput.
-func (s *imageStage) finishesInTimeLocked(n int, left time.Duration) bool {
-	ahead := float64(s.queued) / (s.rate * float64(s.workers))
-	own := float64(n) / s.rate
-	return time.Duration((ahead+own)*float64(time.Second)) <= left
+func (s *imageStage) finishesInTimeLocked(pixels int64, left time.Duration) bool {
+	if left <= 0 {
+		return false
+	}
+	ahead := float64(s.queuedPixels) / (s.rate * float64(s.workers))
+	own := float64(pixels) / s.rate
+	return ahead+own <= left.Seconds()
 }
 
 // settleTooLargeLocked sheds images that cannot fit even with no other jobs.
@@ -320,9 +326,10 @@ func (s *imageStage) rewrite(ctx context.Context, body []byte) []byte {
 			results[key] = imageResult{size: len(b64)}
 			continue
 		}
+		pixels := imagePixels(b64)
 		var job *imageJob
-		if s.finishesInTimeLocked(len(b64), time.Until(deadline)) {
-			job = s.enqueueLocked(key, b64)
+		if s.finishesInTimeLocked(pixels, time.Until(deadline)) {
+			job = s.enqueueLocked(key, b64, pixels)
 		}
 		if job == nil {
 			// Waiting would not get it in time: back-pressure sends it
@@ -390,6 +397,7 @@ func (s *imageStage) cancelLocked(job *imageJob) {
 	job.cancelled = true
 	if !job.started {
 		s.queued -= len(job.b64)
+		s.queuedPixels -= job.pixels
 	}
 	delete(s.pending, job.key)
 	close(job.done)
@@ -398,32 +406,39 @@ func (s *imageStage) cancelLocked(job *imageJob) {
 // splice builds the body to send: each image with a WebP result becomes a
 // WebP data URL, the rest stays as it was.
 func (s *imageStage) splice(body []byte, imgs []dataImage, keys [][32]byte, results map[[32]byte]imageResult) []byte {
-	const mimeTail = len("png;base64,")
-	var out []byte
+	const (
+		oldMimeTail = "png;base64,"
+		newMimeTail = "webp;base64,"
+		mimeDelta   = len(newMimeTail) - len(oldMimeTail)
+	)
+	outLen := len(body)
+	replaced := false
+	for i, img := range imgs {
+		if r, ok := results[keys[i]]; ok {
+			s.countKnown(body[img.start:img.end], r)
+			if r.webp != nil {
+				replaced = true
+				outLen += mimeDelta + len(r.webp) - (img.end - img.start)
+			}
+		}
+	}
+	if !replaced {
+		return body
+	}
+	out := make([]byte, 0, outLen)
 	last := 0
 	for i, img := range imgs {
 		r := results[keys[i]]
 		if r.webp == nil {
 			continue
 		}
-		if out == nil {
-			out = make([]byte, 0, len(body))
-		}
-		out = append(out, body[last:img.start-mimeTail]...)
-		out = append(out, "webp;base64,"...)
+		out = append(out, body[last:img.start-len(oldMimeTail)]...)
+		out = append(out, newMimeTail...)
 		out = append(out, r.webp...)
 		last = img.end
 		s.stats.replaced.Add(1)
 		s.stats.replacedBytes.Add(int64(img.end - img.start))
 		s.stats.replacedWebp.Add(int64(len(r.webp)))
-	}
-	for i, img := range imgs {
-		if r, ok := results[keys[i]]; ok {
-			s.countKnown(body[img.start:img.end], r)
-		}
-	}
-	if out == nil {
-		return body
 	}
 	return append(out, body[last:]...)
 }
@@ -441,6 +456,7 @@ func (s *imageStage) work() {
 		}
 		job.started = true
 		s.queued -= len(job.b64)
+		s.queuedPixels -= job.pixels
 		s.mu.Unlock()
 		began := time.Now()
 		estimate := imageDecodeEstimate(job.b64)
@@ -453,7 +469,7 @@ func (s *imageStage) work() {
 		s.mu.Lock()
 		if took > 0 {
 			const weight = 0.2
-			s.rate = (1-weight)*s.rate + weight*float64(len(job.b64))/took.Seconds()
+			s.rate = (1-weight)*s.rate + weight*float64(job.pixels)/took.Seconds()
 		}
 		if !job.cancelled {
 			s.cache.put(job.key, r)
@@ -520,7 +536,8 @@ func (s *imageStage) snapshot() map[string]any {
 		"kept":           st.kept.Load(), "failed": st.failed.Load(), "busy": st.busy.Load(),
 		"small": st.small.Load(), "other_format": st.otherFormat.Load(), "other_format_bytes": st.otherBytes.Load(),
 		"transcode_ms_avg": perMs(st.nanos.Load(), st.distinct.Load()), "queued": len(s.jobs),
-		"rate_kib_s": rate / 1024, "cached": cached, "cache_bytes": cacheBytes,
+		"rate_mpix_s": rate / 1e6, "rate_kib_s": rate / imageFallbackPixelsPerByte / 1024,
+		"cached": cached, "cache_bytes": cacheBytes,
 	}
 	if s.mode == imagesWebp {
 		snap["wait_ms"] = s.wait.Milliseconds()
