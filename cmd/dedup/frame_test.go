@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // prose is compressible text standing in for tool output and messages.
@@ -22,45 +27,195 @@ func prose(n int) []byte {
 	return b.Bytes()[:n]
 }
 
+// mixedTextBase64 builds a realistic mixed JSON + random base64 screenshot payload.
+func mixedTextBase64(textBytes, rawImgBytes int) []byte {
+	var b bytes.Buffer
+	b.Grow(textBytes + rawImgBytes*4/3 + 256)
+	b.WriteString(`{"model":"claude-sonnet","messages":[{"role":"user","content":[{"type":"text","text":"`)
+	b.Write(prose(textBytes))
+	b.WriteString(`"},{"type":"image","data":"`)
+	b.WriteString(image(rawImgBytes))
+	b.WriteString(`"}]}]}`)
+	return b.Bytes()
+}
+
 var modes = []struct {
 	name string
 	mode compression
 }{{"auto", compressAuto}, {"huffman", compressHuffman}, {"off", compressOff}}
 
-// BenchmarkEncode frames 3 MiB in each mode: new base64, new text, and
-// content the decoder already holds. The last is the steady state of a
-// conversation resending its history.
+type edg2TagCounts struct {
+	L, R, D, M, E int
+}
+
+// inspectEDG2Tags decompresses an EDG2 frame and counts each record tag.
+func inspectEDG2Tags(t *testing.T, frame []byte) edg2TagCounts {
+	t.Helper()
+	if len(frame) < len(frameMagic2)+1 || string(frame[:len(frameMagic2)]) != frameMagic2 {
+		t.Fatalf("not an EDG2 frame (len=%d)", len(frame))
+	}
+	payload := frame[len(frameMagic2)+1:]
+	var src io.Reader
+	switch frame[len(frameMagic2)] {
+	case edg2CompRaw:
+		src = bytes.NewReader(payload)
+	case edg2CompZstd:
+		dec, err := zstd.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("zstd.NewReader: %v", err)
+		}
+		defer dec.Close()
+		src = dec
+	default:
+		t.Fatalf("unknown EDG2 compression flag %d", frame[len(frameMagic2)])
+	}
+	r := bufio.NewReader(src)
+	var counts edg2TagCounts
+	for {
+		tag, err := r.ReadByte()
+		if err != nil {
+			t.Fatalf("read tag: %v", err)
+		}
+		switch tag {
+		case 'E':
+			counts.E++
+			return counts
+		case 'L':
+			counts.L++
+			n, err := binary.ReadUvarint(r)
+			if err != nil {
+				t.Fatalf("read L len: %v", err)
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(n)); err != nil {
+				t.Fatalf("skip L body: %v", err)
+			}
+		case 'R':
+			counts.R++
+			if _, err := io.CopyN(io.Discard, r, int64(len(digest16{}))); err != nil {
+				t.Fatalf("skip R: %v", err)
+			}
+		case 'D':
+			counts.D++
+			k, err := binary.ReadUvarint(r)
+			if err != nil {
+				t.Fatalf("read D count: %v", err)
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(k)*int64(len(digest16{}))); err != nil {
+				t.Fatalf("skip D hashes: %v", err)
+			}
+		case 'M':
+			counts.M++
+			if _, err := io.CopyN(io.Discard, r, int64(len(digest16{}))); err != nil {
+				t.Fatalf("skip M: %v", err)
+			}
+		default:
+			t.Fatalf("unknown tag %q", tag)
+		}
+	}
+}
+
+// BenchmarkEncode compares pooled EDG1 and EDG2 across cached-16, new-text,
+// and mixed-text-base64 workloads, reporting compression ratio via b.ReportMetric.
 func BenchmarkEncode(b *testing.B) {
-	inputs := []struct {
+	edg2Opts := edg2Options{zstdWindow: encodeEDG2Window, zstdLevel: zstd.SpeedDefault}
+
+	// cached-16: 16-turn conversation (~4 MiB) with all chunks & recipes held.
+	b.Run("cached-16", func(b *testing.B) {
+		imgs := make([]string, 16)
+		for i := range imgs {
+			imgs[i] = image(180 << 10)
+		}
+		body := conversation(16, imgs)
+
+		b.Run("edg1", func(b *testing.B) {
+			known := newLRU(64 << 20)
+			first, err := encodeFrame(body, known, compressAuto)
+			if err != nil {
+				b.Fatal(err)
+			}
+			known.settle(first.litHashes, true)
+			b.SetBytes(int64(len(body)))
+			var frame int
+			for b.Loop() {
+				res, err := encodeFrame(body, known, compressAuto)
+				if err != nil {
+					b.Fatal(err)
+				}
+				frame = len(res.frame)
+			}
+			b.ReportMetric(float64(len(body))/float64(frame), "ratio")
+			b.ReportMetric(float64(frame), "frame_B")
+		})
+
+		b.Run("edg2", func(b *testing.B) {
+			known := newLRU(64 << 20)
+			recipes := newLRU(defaultRecipeBytes)
+			// Turn 1: cache chunks.
+			t1, err := encodeFrame2(body, known, recipes, compressAuto, edg2Opts)
+			if err != nil {
+				b.Fatal(err)
+			}
+			known.settle(t1.litHashes, true)
+			recipes.settle(t1.recipeHashes, true)
+			// Turn 2: define recipes.
+			t2, err := encodeFrame2(body, known, recipes, compressAuto, edg2Opts)
+			if err != nil {
+				b.Fatal(err)
+			}
+			known.settle(t2.litHashes, true)
+			recipes.settle(t2.recipeHashes, true)
+
+			b.SetBytes(int64(len(body)))
+			var frame int
+			for b.Loop() {
+				res, err := encodeFrame2(body, known, recipes, compressAuto, edg2Opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				frame = len(res.frame)
+			}
+			b.ReportMetric(float64(len(body))/float64(frame), "ratio")
+			b.ReportMetric(float64(frame), "frame_B")
+		})
+	})
+
+	freshInputs := []struct {
 		name string
 		body []byte
-	}{{"new-base64", []byte(image(3 << 20))}, {"new-text", prose(4 << 20)}}
-	for _, in := range inputs {
-		for _, m := range modes {
-			b.Run(in.name+"/"+m.name, func(b *testing.B) {
+	}{
+		{"new-text", prose(4 << 20)},
+		{"mixed-text-base64", mixedTextBase64(1<<20, 1500<<10)},
+	}
+	for _, in := range freshInputs {
+		b.Run(in.name, func(b *testing.B) {
+			b.Run("edg1", func(b *testing.B) {
 				b.SetBytes(int64(len(in.body)))
 				var frame int
 				for b.Loop() {
-					res, err := encodeFrame(in.body, newLRU(64<<20), m.mode)
+					res, err := encodeFrame(in.body, newLRU(64<<20), compressAuto)
 					if err != nil {
 						b.Fatal(err)
 					}
 					frame = len(res.frame)
 				}
 				b.ReportMetric(float64(len(in.body))/float64(frame), "ratio")
+				b.ReportMetric(float64(frame), "frame_B")
 			})
-		}
+			b.Run("edg2", func(b *testing.B) {
+				b.SetBytes(int64(len(in.body)))
+				var frame int
+				for b.Loop() {
+					res, err := encodeFrame2(in.body, newLRU(64<<20), newLRU(defaultRecipeBytes), compressAuto, edg2Opts)
+					if err != nil {
+						b.Fatal(err)
+					}
+					frame = len(res.frame)
+				}
+				b.ReportMetric(float64(len(in.body))/float64(frame), "ratio")
+				b.ReportMetric(float64(frame), "frame_B")
+			})
+		})
 	}
-	b.Run("cached", func(b *testing.B) {
-		body := prose(4 << 20)
-		known := newLRU(64 << 20)
-		first, _ := encodeFrame(body, known, compressAuto)
-		known.settle(first.litHashes, true)
-		b.SetBytes(int64(len(body)))
-		for b.Loop() {
-			encodeFrame(body, known, compressAuto)
-		}
-	})
 }
 
 func TestFrameModesRoundTrip(t *testing.T) {
@@ -86,6 +241,133 @@ func TestFrameModesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEDG2ModesRoundTrip(t *testing.T) {
+	inputs := map[string][]byte{
+		"base64": []byte(image(400 << 10)),
+		"text":   prose(400 << 10),
+		"mixed":  mixedTextBase64(200<<10, 400<<10),
+	}
+	for name, body := range inputs {
+		for _, m := range modes {
+			res, err := encodeFrame2(body, newLRU(64<<20), newLRU(defaultRecipeBytes), m.mode, edg2Options{
+				zstdWindow: frontEDG2Window,
+				zstdLevel:  zstd.SpeedFastest,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, mc, mr, err := decodeFrame2(res.frame, len(body), newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+			if err != nil || len(mc) != 0 || len(mr) != 0 || !bytes.Equal(got, body) {
+				t.Fatalf("edg2 %s/%s: err %v, missing chunks %d recipes %d", name, m.name, err, len(mc), len(mr))
+			}
+			ratio := float64(len(body)) / float64(len(res.frame))
+			if m.mode != compressOff && ratio < 1.25 {
+				t.Errorf("edg2 %s/%s: ratio %.2f (want >= 1.25; AllLitEntropy broken?)", name, m.name, ratio)
+			}
+			if m.mode == compressOff && ratio > 1.01 {
+				t.Errorf("edg2 %s/off compressed: ratio %.2f", name, ratio)
+			}
+		}
+	}
+}
+
+// TestEDG2MixedFrameBeatsEDG1 verifies that EDG2 (zstd + AllLitEntropyCompression)
+// avoids EDG1's mixed-frame BestSpeed/HuffmanOnly dilemma, compresses pure
+// base64 near the 1.33x Shannon limit, and restores exact bytes.
+func TestEDG2MixedFrameBeatsEDG1(t *testing.T) {
+	// Build a realistic mixed JSON + base64 frame where JSON code/logs wrap a
+	// screenshot (flushing deflate's 32 KiB window, while zstd's 512 KiB / 2 MiB
+	// window matches across the screenshot and huff0 compresses the base64).
+	buildLongRangeMixed := func() []byte {
+		// Unique JSON lines with high vocabulary diversity (> 32 KiB) followed
+		// by a random base64 screenshot and a slightly edited version of the
+		// same JSON log (simulating a diff / follow-up tool call).
+		var part bytes.Buffer
+		for i := 0; i < 4000; i++ {
+			fmt.Fprintf(&part, `{"id":"req-%06d","file":"pkg/service/handler_%03d.go","msg":"processing request batch %d with status ok"},`+"\n", i, i%251, i)
+		}
+		textA := part.Bytes()
+		// Perturb every line slightly so chunks differ (no CDC dedup) yet LZ77 matches across >32 KiB.
+		textB := bytes.ReplaceAll(textA, []byte(`"status ok"`), []byte(`"status ok v2"`))
+		var b bytes.Buffer
+		b.WriteString(`{"messages":[{"role":"user","content":"`)
+		b.Write(textA)
+		b.WriteString(`"},{"role":"user","image":"`)
+		b.WriteString(image(200 << 10))
+		b.WriteString(`"},{"role":"assistant","content":"`)
+		b.Write(textB)
+		b.WriteString(`"}]}`)
+		return b.Bytes()
+	}
+
+	cases := []struct {
+		name        string
+		body        []byte
+		minGainPct  float64 // minimum % smaller than EDG1
+	}{
+		// Long-range JSON + screenshot + JSON: EDG2's larger zstd window + AllLitEntropy
+		// cuts the JSON portion by >50% and overall frame size by ~10%+ even on Go 1.25
+		// (and even more on Go 1.27 where flate.BestSpeed stores base64).
+		{"mixed-json-base64-window", buildLongRangeMixed(), 8.0},
+		// Simple mixed JSON + large random base64 (note ~600 KiB crypto/rand is an
+		// incompressible floor): EDG2 still strictly beats EDG1 in every config.
+		{"mixed-text-base64", mixedTextBase64(400<<10, 600<<10), 1.0},
+	}
+	configs := []struct {
+		name string
+		opts edg2Options
+	}{
+		{"front-fastest-512k", edg2Options{zstdWindow: frontEDG2Window, zstdLevel: zstd.SpeedFastest}},
+		{"encode-default-2m", edg2Options{zstdWindow: encodeEDG2Window, zstdLevel: zstd.SpeedDefault}},
+	}
+	for _, tc := range cases {
+		edg1, err := encodeFrame(tc.body, newLRU(64<<20), compressAuto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cfg := range configs {
+			t.Run(tc.name+"/"+cfg.name, func(t *testing.T) {
+				edg2, err := encodeFrame2(tc.body, newLRU(64<<20), newLRU(defaultRecipeBytes), compressAuto, cfg.opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, mc, mr, err := decodeFrame2(edg2.frame, len(tc.body), newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+				if err != nil || len(mc) != 0 || len(mr) != 0 || !bytes.Equal(got, tc.body) {
+					t.Fatalf("decode failed: err=%v mc=%d mr=%d equal=%v", err, len(mc), len(mr), bytes.Equal(got, tc.body))
+				}
+				gainPct := 100 * float64(len(edg1.frame)-len(edg2.frame)) / float64(len(edg1.frame))
+				t.Logf("body=%d edg1=%d (%.2fx) edg2=%d (%.2fx, %.1f%% smaller)",
+					len(tc.body), len(edg1.frame), float64(len(tc.body))/float64(len(edg1.frame)),
+					len(edg2.frame), float64(len(tc.body))/float64(len(edg2.frame)), gainPct)
+				if gainPct < tc.minGainPct {
+					t.Fatalf("edg2 (%d) gain %.1f%% < %.1f%% over edg1 (%d) on %s",
+						len(edg2.frame), gainPct, tc.minGainPct, len(edg1.frame), tc.name)
+				}
+			})
+		}
+	}
+
+	// Explicitly verify AllLitEntropyCompression on pure random base64: without
+	// it, SpeedFastest/SpeedDefault emit 1.00x raw blocks (~1.00 ratio).
+	pureB64 := []byte(image(400 << 10))
+	for _, cfg := range configs {
+		t.Run("pure-base64/"+cfg.name, func(t *testing.T) {
+			edg2, err := encodeFrame2(pureB64, newLRU(64<<20), newLRU(defaultRecipeBytes), compressAuto, cfg.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ratio := float64(len(pureB64)) / float64(len(edg2.frame))
+			if ratio < 1.30 {
+				t.Fatalf("pure base64 ratio %.3f < 1.30 (AllLitEntropyCompression not effective)", ratio)
+			}
+			got, mc, mr, err := decodeFrame2(edg2.frame, len(pureB64), newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+			if err != nil || len(mc) != 0 || len(mr) != 0 || !bytes.Equal(got, pureB64) {
+				t.Fatalf("decode pure base64 failed: err=%v mc=%d mr=%d", err, len(mc), len(mr))
+			}
+		})
+	}
+}
+
 // A chunk is referenced only once a frame carrying it has been read, so a
 // frame racing an unanswered one never names chunks the decoder lacks.
 func TestUnansweredChunksAreSentAgain(t *testing.T) {
@@ -102,6 +384,61 @@ func TestUnansweredChunksAreSentAgain(t *testing.T) {
 	third, _ := encodeFrame(body, known, compressAuto)
 	if third.literals != 0 {
 		t.Fatalf("third frame resent %d held chunks", third.literals)
+	}
+}
+
+// A recipe ('D') is referenced by 'M' only once a frame defining it has settled,
+// so concurrent in-flight HTTP/2 frames never emit 'M' prematurely.
+func TestEDG2UnansweredRecipesAreSentAsD(t *testing.T) {
+	known := newLRU(64 << 20)
+	recipes := newLRU(defaultRecipeBytes)
+	body := prose(600 << 10)
+	opts := edg2Options{zstdWindow: frontEDG2Window, zstdLevel: zstd.SpeedFastest}
+
+	// Turn 1: settle chunks so they are held.
+	t1, err := encodeFrame2(body, known, recipes, compressAuto, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known.settle(t1.litHashes, true)
+	recipes.settle(t1.recipeHashes, true)
+
+	// Frame A defines recipes ('D') and is still in flight (unsettled).
+	frameA, err := encodeFrame2(body, known, recipes, compressAuto, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frameA.recipesDefined == 0 || frameA.recipesUsed != 0 {
+		t.Fatalf("frame A: defined=%d used=%d, want defined>0 used=0", frameA.recipesDefined, frameA.recipesUsed)
+	}
+	// Concurrent Frame B must NOT emit 'M' before Frame A settles.
+	frameB, err := encodeFrame2(body, known, recipes, compressAuto, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frameB.recipesUsed != 0 || frameB.recipesDefined != frameA.recipesDefined {
+		t.Fatalf("frame B emitted M while A in flight: defined=%d used=%d", frameB.recipesDefined, frameB.recipesUsed)
+	}
+	if tags := inspectEDG2Tags(t, frameB.frame); tags.M != 0 || tags.D != frameA.recipesDefined {
+		t.Fatalf("frame B wire tags = %+v, want D=%d M=0", tags, frameA.recipesDefined)
+	}
+
+	// Frame A succeeds; Frame B fails (lost).
+	known.settle(frameA.litHashes, true)
+	recipes.settle(frameA.recipeHashes, true)
+	known.settle(frameB.litHashes, false)
+	recipes.settle(frameB.recipeHashes, false)
+
+	// Frame C must now emit 'M'.
+	frameC, err := encodeFrame2(body, known, recipes, compressAuto, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frameC.recipesUsed != frameA.recipesDefined || frameC.recipesDefined != 0 {
+		t.Fatalf("frame C: defined=%d used=%d, want defined=0 used=%d", frameC.recipesDefined, frameC.recipesUsed, frameA.recipesDefined)
+	}
+	if tags := inspectEDG2Tags(t, frameC.frame); tags.M != frameA.recipesDefined || tags.D != 0 {
+		t.Fatalf("frame C wire tags = %+v, want D=0 M=%d", tags, frameA.recipesDefined)
 	}
 }
 
@@ -131,12 +468,30 @@ func TestRepeatWithinFrameIsReferenced(t *testing.T) {
 	if err != nil || len(missing) != 0 || !bytes.Equal(got, body) {
 		t.Fatalf("err %v, missing %d", err, len(missing))
 	}
+
+	// Same check for EDG2: repeated literals within one frame become 'R' (not recipes).
+	res2, err := encodeFrame2(body, newLRU(64<<20), newLRU(defaultRecipeBytes), compressOff, edg2Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.refs == 0 || res2.recipesDefined != 0 || res2.recipesUsed != 0 {
+		t.Fatalf("edg2 in-frame repeat: refs=%d defined=%d used=%d, want refs>0 defined=0 used=0",
+			res2.refs, res2.recipesDefined, res2.recipesUsed)
+	}
+	got2, mc, mr, err := decodeFrame2(res2.frame, len(body), newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+	if err != nil || len(mc) != 0 || len(mr) != 0 || !bytes.Equal(got2, body) {
+		t.Fatalf("edg2 decode: err=%v mc=%d mr=%d", err, len(mc), len(mr))
+	}
 }
 
 // The encoder budgets 2x the body: the body itself and the frame. Base64
 // makes auto mode deflate twice, which must reuse the frame's buffer.
 func TestEncodeAllocatesOneFrame(t *testing.T) {
 	body := []byte(image(8 << 20))
+	// Warm the pools once so pool creation does not distort the steady-state check.
+	if _, err := encodeFrame(body[:64<<10], newLRU(64<<20), compressAuto); err != nil {
+		t.Fatal(err)
+	}
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -146,9 +501,27 @@ func TestEncodeAllocatesOneFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	ratio := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body))
-	t.Logf("allocated %.3fx the body for a %.3fx frame", ratio, float64(len(res.frame))/float64(len(body)))
+	t.Logf("edg1 allocated %.3fx the body for a %.3fx frame", ratio, float64(len(res.frame))/float64(len(body)))
 	if ratio > 1.25 {
-		t.Fatalf("encoding allocated %.2fx the body", ratio)
+		t.Fatalf("edg1 encoding allocated %.2fx the body", ratio)
+	}
+
+	// Verify the same streaming 2x body memory contract for EDG2.
+	opts := edg2Options{zstdWindow: frontEDG2Window, zstdLevel: zstd.SpeedFastest}
+	if _, err := encodeFrame2(body[:64<<10], newLRU(64<<20), newLRU(defaultRecipeBytes), compressAuto, opts); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	res2, err := encodeFrame2(body, newLRU(64<<20), newLRU(defaultRecipeBytes), compressAuto, opts)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ratio2 := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body))
+	t.Logf("edg2 allocated %.3fx the body for a %.3fx frame", ratio2, float64(len(res2.frame))/float64(len(body)))
+	if ratio2 > 1.25 {
+		t.Fatalf("edg2 encoding allocated %.2fx the body", ratio2)
 	}
 }
 

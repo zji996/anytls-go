@@ -552,7 +552,7 @@ func TestEvictedSingleChunkReframesSmall(t *testing.T) {
 	if len(pieces) < 4 {
 		t.Fatalf("expected many chunks, got %d", len(pieces))
 	}
-	evicted := sha(pieces[len(pieces)/2])
+	evicted := sha16(pieces[len(pieces)/2])
 	c.dec.cache.remove(evicted)
 
 	type decReq struct {

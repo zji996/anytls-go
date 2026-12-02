@@ -50,7 +50,7 @@ func TestCacheMemoryMatchesFlagHelp(t *testing.T) {
 				if c.values {
 					v = make([]byte, n)
 				}
-				var d digest
+				var d digest16
 				d[0], d[1], d[2], d[3] = byte(i), byte(i>>8), byte(i>>16), byte(i>>24)
 				keep.put(d, n, v)
 			}

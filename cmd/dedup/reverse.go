@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // The reverse modes put the same pair in front of plain HTTP services that a
@@ -40,6 +42,7 @@ func runEncode(args []string) {
 	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64 + image budgets; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the encoder before the proxies (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
+	zstdWindowKiB := fs.Int("zstd-window-kib", encodeEDG2Window>>10, "EDG2 zstd window size in KiB (power of two, 1..4096)")
 	probe := fs.Duration("probe-interval", 5*time.Second, "decoder health check interval")
 	drain := fs.Duration("drain", 30*time.Second, "on SIGTERM, time for open requests to finish")
 	imagesFlag := fs.String("images", imagesOff, "PNG data URLs: off, shadow (measure what WebP would save; requests are not changed) or webp (send them as WebP)")
@@ -59,6 +62,10 @@ func runEncode(args []string) {
 	mode, err := parseCompression(*compressFlag)
 	if err != nil {
 		log.Fatal(err)
+	}
+	zstdWindow := *zstdWindowKiB << 10
+	if !validEDG2Window(zstdWindow) {
+		log.Fatalf("bad -zstd-window-kib %d: want power of two in 1..%d", *zstdWindowKiB, maxEDG2Window>>10)
 	}
 	images, err := parseImages(*imagesFlag, *imagesQuality, *imagesWorkers, *imagesWait)
 	if err != nil {
@@ -90,6 +97,8 @@ func runEncode(args []string) {
 	enc.inflight = &budget{limit: *inflightMiB << 20}
 	enc.inflightWait = *inflightWait
 	enc.compress = mode
+	enc.zstdWindow = zstdWindow
+	enc.zstdLevel = zstd.SpeedDefault
 	enc.images = images
 	go probeLoop(enc, up, *probe, nil)
 	serveAdmin(*admin, enc.snapshot)

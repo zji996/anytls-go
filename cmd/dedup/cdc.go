@@ -59,7 +59,7 @@ func cut(data []byte) int {
 
 // chunks splits data into content-defined pieces that share its backing array.
 func chunks(data []byte) [][]byte {
-	var out [][]byte
+	out := make([][]byte, 0, len(data)/avgChunk+1)
 	for len(data) > 0 {
 		n := cut(data)
 		out = append(out, data[:n])

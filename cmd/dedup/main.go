@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
@@ -97,6 +98,7 @@ func runFront(args []string) {
 	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the front before the proxy (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
+	zstdWindowKiB := fs.Int("zstd-window-kib", frontEDG2Window>>10, "EDG2 zstd window size in KiB (power of two, 1..4096)")
 	probe := fs.Duration("probe-interval", 5*time.Second, "decoder health check interval")
 	reverse := fs.String("reverse", "", "plain HTTP listen address of the reverse entry, e.g. 192.168.8.1:10863; off unless set")
 	reverseOrigins := fs.String("reverse-origins", "", "file of upstreams the reverse entry may reach, one per line; SIGHUP reloads it")
@@ -139,9 +141,14 @@ func runFront(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	zstdWindow := *zstdWindowKiB << 10
+	if !validEDG2Window(zstdWindow) {
+		log.Fatalf("bad -zstd-window-kib %d: want power of two in 1..%d", *zstdWindowKiB, maxEDG2Window>>10)
+	}
 	lc := laneConfig{
 		via: viaURL, decoder: decURL, indexBytes: *indexMiB << 20, maxBody: *maxBodyMiB << 20,
-		inflight: &budget{limit: *inflightMiB << 20}, inflightWait: *inflightWait, compress: mode, probe: *probe,
+		inflight: &budget{limit: *inflightMiB << 20}, inflightWait: *inflightWait, compress: mode,
+		zstdWindow: zstdWindow, zstdLevel: zstd.SpeedFastest, probe: *probe,
 	}
 	f := newFront(list, ca, newLaneSet(maxLanes, lc.newLane))
 	f.maxConns = *maxConns
@@ -211,6 +218,8 @@ type laneConfig struct {
 	inflight            *budget
 	inflightWait        time.Duration
 	compress            compression
+	zstdWindow          int
+	zstdLevel           zstd.EncoderLevel
 	probe               time.Duration
 }
 
@@ -231,6 +240,12 @@ func (c laneConfig) newLane(user, pass string) *lane {
 	enc.inflight = c.inflight
 	enc.inflightWait = c.inflightWait
 	enc.compress = c.compress
+	if c.zstdWindow > 0 {
+		enc.zstdWindow = c.zstdWindow
+	}
+	if c.zstdLevel != 0 {
+		enc.zstdLevel = c.zstdLevel
+	}
 	direct := newProxy(route{via: &via})
 	enc.origin = direct.Transport
 	log.Printf("lane %q via %s", user, via.Host)

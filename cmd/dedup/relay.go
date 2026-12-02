@@ -19,16 +19,23 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	hdrFrame   = "X-Edge-Dedup"         // "1" on a framed request
+	hdrFrame   = "X-Edge-Dedup"         // "1" (EDG1) or "2" (EDG2) on a framed request
+	hdrFrames  = "X-Edge-Dedup-Frames"  // on /health: frame versions the decoder accepts
 	hdrLen     = "X-Edge-Dedup-Len"     // original body length
 	hdrEpoch   = "X-Edge-Dedup-Epoch"   // decoder instance; on every decoder response
 	hdrMissing = "X-Edge-Dedup-Missing" // 409: count of unknown references (hashes in body)
 	hdrReset   = "X-Edge-Dedup-Reset"   // 409: decoder restarted, drop the whole index
 	hdrH2C     = "X-Edge-Dedup-H2c"     // "1" on /health: the decoder also speaks HTTP/2 without TLS
 	hdrDomains = "X-Edge-Dedup-Domains" // on /health: the origins the decoder accepts
+
+	frameV1       = "edg1"
+	frameV2       = "edg2"
+	framesOffered = frameV1 + "," + frameV2
 )
 
 // dedupHost names the decoder itself; anytls servers route streams to it to
@@ -332,6 +339,7 @@ type counters struct {
 
 type encoder struct {
 	known     *lru
+	recipes   *lru
 	maxBody   int64
 	epoch     atomic.Value // string; empty while no decoder is answering
 	lastEpoch atomic.Value // string; the decoder the index belongs to
@@ -345,6 +353,8 @@ type encoder struct {
 	useH2 atomic.Bool
 	// zstdOK is set while the decoder can restore a zstd coding.
 	zstdOK atomic.Bool
+	// edg2OK is set while the decoder advertises edg2 on /health.
+	edg2OK atomic.Bool
 	// decoderDomains is the origin list the decoder last advertised on
 	// /health; nil while it advertised none (an older decoder), which lets
 	// the front fall back to its own intercept list.
@@ -359,8 +369,10 @@ type encoder struct {
 	inflightWait time.Duration
 	// origin, if set, sends a framed request straight to its origin when the
 	// decoder cannot be reached.
-	origin   http.RoundTripper
-	compress compression
+	origin     http.RoundTripper
+	compress   compression
+	zstdWindow int
+	zstdLevel  zstd.EncoderLevel
 	// images, if set, measures (shadow) or applies (webp) re-encoding
 	// screenshots. It only sees requests that are framed: one that passes
 	// through plain (decoder down, body too large, no memory) keeps its PNGs.
@@ -385,19 +397,27 @@ type framedRequest struct {
 	orig   []byte
 	// recoded is body compressed again for a resend once images were
 	// rewritten; resendBytes makes it at most once, under recodeMu.
-	recodeMu sync.Mutex
-	recoded  []byte
-	lits     []digest
-	held     *share
-	known    *lru
-	host     *hostCounters
-	settled  sync.Once
+	recodeMu     sync.Mutex
+	recoded      []byte
+	lits         []digest16
+	recipeHashes []digest16
+	held         *share
+	known        *lru
+	recipes      *lru
+	edg2         bool
+	host         *hostCounters
+	settled      sync.Once
 }
 
-// settle ends the frame's claims on its literals, once: held if the decoder
-// read the frame, else forgotten so that no later frame refers to them.
+// settle ends the frame's claims on its literals and recipes, once: held if
+// the decoder read the frame, else forgotten so that no later frame refers to them.
 func (f *framedRequest) settle(read bool) {
-	f.settled.Do(func() { f.known.settle(f.lits, read) })
+	f.settled.Do(func() {
+		f.known.settle(f.lits, read)
+		if f.recipes != nil {
+			f.recipes.settle(f.recipeHashes, read)
+		}
+	})
 }
 
 // done drops the body once a response or a final error is in: nothing will
@@ -408,7 +428,14 @@ func (f *framedRequest) done() {
 }
 
 func newEncoder(upstream route, indexBytes, maxBody int64) *encoder {
-	e := &encoder{known: newLRU(indexBytes), maxBody: maxBody, inflight: &budget{}}
+	e := &encoder{
+		known:      newLRU(indexBytes),
+		recipes:    newLRU(defaultRecipeBytes),
+		maxBody:    maxBody,
+		inflight:   &budget{},
+		zstdWindow: defaultEDG2Window,
+		zstdLevel:  zstd.SpeedDefault,
+	}
 	e.epoch.Store("")
 	e.lastEpoch.Store("")
 	e.proxy = newProxy(upstream)
@@ -481,8 +508,9 @@ func (e *encoder) learnEpoch(epoch string) {
 		log.Printf("decoder %s answering; framing on", epoch)
 	}
 	if old := e.lastEpoch.Swap(epoch); old != "" && old != epoch {
-		// A different decoder instance: its cache is empty.
+		// A different decoder instance: its cache and recipes are empty.
 		e.known.reset()
+		e.recipes.reset()
 		e.stats.resets.Add(1)
 		log.Printf("decoder epoch %s -> %s; index reset", old, epoch)
 	}
@@ -508,6 +536,7 @@ func (e *encoder) probe(ctx context.Context, decoder *url.URL) {
 	if err != nil {
 		e.offerH2(false)
 		e.zstdOK.Store(false)
+		e.edg2OK.Store(false)
 		e.decoderDomains.Store(nil)
 		e.pause("decoder probe", err)
 		return
@@ -517,12 +546,14 @@ func (e *encoder) probe(ctx context.Context, decoder *url.URL) {
 	if epoch := resp.Header.Get(hdrEpoch); resp.StatusCode == http.StatusNoContent && epoch != "" {
 		e.offerH2(resp.Header.Get(hdrH2C) == "1")
 		e.zstdOK.Store(offersCoding(resp.Header.Get(hdrCodings), codingZstd))
+		e.edg2OK.Store(offersCoding(resp.Header.Get(hdrFrames), frameV2))
 		e.learnDomains(resp.Header)
 		e.learnEpoch(epoch)
 		return
 	}
 	e.offerH2(false)
 	e.zstdOK.Store(false)
+	e.edg2OK.Store(false)
 	e.decoderDomains.Store(nil)
 	e.pause("decoder probe", errStatus(resp.StatusCode))
 }
@@ -757,6 +788,23 @@ func (r *releasingBody) dropLocked() {
 	}
 }
 
+func (e *encoder) encode(body []byte, edg2 bool) (encodeResult, error) {
+	if edg2 {
+		return encodeFrame2(body, e.known, e.recipes, e.compress, edg2Options{
+			zstdWindow: e.zstdWindow,
+			zstdLevel:  e.zstdLevel,
+		})
+	}
+	return encodeFrame(body, e.known, e.compress)
+}
+
+func frameHeaderValue(edg2 bool) string {
+	if edg2 {
+		return "2"
+	}
+	return "1"
+}
+
 func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if reason := e.skipReason(r); reason != plainNone {
 		e.recordPlainStream(r, reason)
@@ -799,14 +847,23 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e.images != nil {
 		body = e.images.process(r.Context(), body)
 	}
-	framed := &framedRequest{body: body, coding: coding, held: held, known: e.known}
+	useEDG2 := e.edg2OK.Load()
+	framed := &framedRequest{
+		body:    body,
+		coding:  coding,
+		held:    held,
+		known:   e.known,
+		recipes: e.recipes,
+		edg2:    useEDG2,
+	}
 	if coding == codingZstd && len(body) > 0 && &body[0] == &decoded[0] {
 		// No image was rewritten: a resend can carry the client's own bytes.
 		framed.orig = raw
 	}
-	res, err := encodeFrame(body, e.known, e.compress)
+	res, err := e.encode(body, useEDG2)
 	if err != nil {
 		e.known.settle(res.litHashes, false)
+		e.recipes.settle(res.recipeHashes, false)
 		log.Printf("encode: %v; sending plain", err)
 		plain, err := plainCopy(r, framed)
 		if err != nil {
@@ -830,7 +887,8 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hs.sentBytes.Add(int64(len(res.frame)))
 	hs.refBytes.Add(int64(res.refBytes))
 	framed.lits = res.litHashes
-	// Unanswered claims would keep their chunks from being referenced.
+	framed.recipeHashes = res.recipeHashes
+	// Unanswered claims would keep their chunks/recipes from being referenced.
 	defer framed.settle(false)
 	r = r.WithContext(context.WithValue(r.Context(), frameCtxKey{}, framed))
 	kept := int64(len(body) + len(framed.orig))
@@ -839,7 +897,7 @@ func (e *encoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if coding != "" {
 		r.Header.Set(hdrCoding, coding)
 	}
-	r.Header.Set(hdrFrame, "1")
+	r.Header.Set(hdrFrame, frameHeaderValue(useEDG2))
 	r.Header.Set(hdrLen, strconv.Itoa(len(body)))
 	r.Header.Set(hdrEpoch, e.epoch.Load().(string))
 	e.proxy.ServeHTTP(w, r)
@@ -895,7 +953,7 @@ func (e *encoder) send(base http.RoundTripper, req *http.Request, framed *framed
 	framed.settle(readByDecoder)
 	hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	e.applyConflict(resp, hashes, readByDecoder)
+	e.applyConflict(resp, hashes, readByDecoder, framed.edg2)
 	e.learnEpoch(resp.Header.Get(hdrEpoch))
 	e.stats.retries.Add(1)
 	if !readByDecoder {
@@ -904,35 +962,55 @@ func (e *encoder) send(base http.RoundTripper, req *http.Request, framed *framed
 	return e.reframe(base, req, framed)
 }
 
-func (e *encoder) applyConflict(resp *http.Response, hashes []byte, readByDecoder bool) {
+func (e *encoder) applyConflict(resp *http.Response, hashes []byte, readByDecoder, edg2 bool) {
 	if resp.Header.Get(hdrReset) != "" {
 		e.known.reset()
+		e.recipes.reset()
 		e.stats.resets.Add(1)
 	} else if readByDecoder {
+		if edg2 {
+			const entrySize = 1 + len(digest16{})
+			for i := 0; i+entrySize <= len(hashes); i += entrySize {
+				var key digest16
+				copy(key[:], hashes[i+1:])
+				switch hashes[i] {
+				case 'C':
+					e.known.remove(key)
+				case 'M':
+					e.recipes.remove(key)
+				}
+			}
+			return
+		}
 		for i := 0; i+len(digest{}) <= len(hashes); i += len(digest{}) {
 			var d digest
 			copy(d[:], hashes[i:])
-			e.known.remove(d)
+			e.known.remove(digestKey(d))
 		}
 	}
 }
 
 // reframe builds and sends a single second frame after a 409 missing/reset so
-// that only the absent chunks travel as literals (and populate the decoder's
+// that only the absent chunks/recipes travel again (and populate the decoder's
 // cache after a restart). Any failure or second 409 falls back to plainCopy.
 func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *framedRequest) (*http.Response, error) {
 	epoch := e.epoch.Load().(string)
 	if epoch == "" || framed.body == nil {
 		return e.resend(base, req, framed)
 	}
-	res, err := encodeFrame(framed.body, e.known, e.compress)
+	useEDG2 := e.edg2OK.Load()
+	res, err := e.encode(framed.body, useEDG2)
 	if err != nil {
 		e.known.settle(res.litHashes, false)
+		e.recipes.settle(res.recipeHashes, false)
 		return e.resend(base, req, framed)
 	}
 	var settled sync.Once
 	settle := func(read bool) {
-		settled.Do(func() { e.known.settle(res.litHashes, read) })
+		settled.Do(func() {
+			e.known.settle(res.litHashes, read)
+			e.recipes.settle(res.recipeHashes, read)
+		})
 	}
 	defer settle(false)
 
@@ -947,7 +1025,7 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 	if framed.coding != "" {
 		retryReq.Header.Set(hdrCoding, framed.coding)
 	}
-	retryReq.Header.Set(hdrFrame, "1")
+	retryReq.Header.Set(hdrFrame, frameHeaderValue(useEDG2))
 	retryReq.Header.Set(hdrLen, strconv.Itoa(len(framed.body)))
 	retryReq.Header.Set(hdrEpoch, epoch)
 
@@ -975,7 +1053,7 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 		settle(readByDecoder)
 		hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		e.applyConflict(resp, hashes, readByDecoder)
+		e.applyConflict(resp, hashes, readByDecoder, useEDG2)
 		e.learnEpoch(resp.Header.Get(hdrEpoch))
 		e.stats.retries.Add(1)
 		return e.resend(base, req, framed)
@@ -1086,6 +1164,7 @@ func (e *encoder) snapshot() map[string]any {
 		// those passed on undecoded; zstd_ok while the decoder restores zstd.
 		"zstd": e.stats.zstd.Load(), "zstd_bytes": e.stats.zstdBytes.Load(),
 		"zstd_passed": e.stats.zstdPassed.Load(), "zstd_ok": e.zstdOK.Load(),
+		"edg2_ok": e.edg2OK.Load(),
 		"by_host": e.byHost.snapshot(),
 	}
 	if e.images != nil {
@@ -1098,6 +1177,7 @@ func (e *encoder) snapshot() map[string]any {
 
 type decoder struct {
 	cache        *lru
+	recipes      *recipeLRU
 	inflight     budget
 	inflightWait time.Duration
 	maxFrame     int64
@@ -1151,6 +1231,7 @@ func newDecoder(upstream route, cacheBytes, maxBody int64) *decoder {
 	rand.Read(b[:])
 	d := &decoder{
 		cache:        newLRU(cacheBytes),
+		recipes:      newRecipeLRU(defaultRecipeBytes),
 		inflightWait: 2 * time.Second,
 		maxBody:      maxBody,
 		maxFrame:     maxBody + maxBody/8 + 4096,
@@ -1211,6 +1292,7 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(hdrH2C, "1")
 		}
 		w.Header().Set(hdrCodings, codingZstd)
+		w.Header().Set(hdrFrames, framesOffered)
 		// The front frames only what this list admits; an empty list
 		// advertises none, and a front that finds no header at all is
 		// talking to an older decoder.
@@ -1234,7 +1316,8 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), serviceCtxKey{}, service))
 	}
-	if r.Header.Get(hdrFrame) != "1" {
+	frameVer := r.Header.Get(hdrFrame)
+	if frameVer != "1" && frameVer != "2" {
 		d.stats.plain.Add(1)
 		hs := d.byHost.get(r.Host)
 		hs.plain.Add(1)
@@ -1266,23 +1349,53 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.reject(w, r, "dedup frame read failed", err)
 		return
 	}
-	body, missing, err := decodeFrame(frame, want, d.cache)
-	if err != nil {
-		d.reject(w, r, "bad dedup frame", err)
-		return
+	var body []byte
+	var missingBody []byte
+	var missingCount int
+	if frameVer == "2" {
+		var missingChunks, missingRecipes []digest16
+		body, missingChunks, missingRecipes, err = decodeFrame2(frame, want, d.cache, d.recipes)
+		if err != nil {
+			d.reject(w, r, "bad dedup frame", err)
+			return
+		}
+		missingCount = len(missingChunks) + len(missingRecipes)
+		if missingCount > 0 {
+			missingBody = make([]byte, 0, missingCount*(1+len(digest16{})))
+			for _, h := range missingChunks {
+				missingBody = append(missingBody, 'C')
+				missingBody = append(missingBody, h[:]...)
+			}
+			for _, rid := range missingRecipes {
+				missingBody = append(missingBody, 'M')
+				missingBody = append(missingBody, rid[:]...)
+			}
+		}
+	} else {
+		var missing []digest
+		body, missing, err = decodeFrame(frame, want, d.cache)
+		if err != nil {
+			d.reject(w, r, "bad dedup frame", err)
+			return
+		}
+		missingCount = len(missing)
+		if missingCount > 0 {
+			missingBody = make([]byte, 0, missingCount*len(digest{}))
+			for _, m := range missing {
+				missingBody = append(missingBody, m[:]...)
+			}
+		}
 	}
 	// The frame is garbage; the rebuilt body is held until sent upstream.
 	held.shrink(int64(want))
-	if len(missing) > 0 {
-		d.misses.Add(int64(len(missing)))
-		w.Header().Set(hdrMissing, strconv.Itoa(len(missing)))
+	if missingCount > 0 {
+		d.misses.Add(int64(missingCount))
+		w.Header().Set(hdrMissing, strconv.Itoa(missingCount))
 		if r.Header.Get(hdrEpoch) != d.epoch {
 			w.Header().Set(hdrReset, "1")
 		}
 		w.WriteHeader(http.StatusConflict)
-		for _, m := range missing {
-			w.Write(m[:])
-		}
+		w.Write(missingBody)
 		return
 	}
 	hs := d.byHost.get(r.Host)
