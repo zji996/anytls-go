@@ -38,6 +38,7 @@ trace.out
 # Local rollout scratch (runbooks, state, credential backups) and agent run state
 /tmp/
 /.local/
+/.rpi/
 
 # Local logs and editor state
 *.log

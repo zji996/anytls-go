@@ -20,6 +20,8 @@
 
 [海外服务器部署](./docs/deployment.md)
 
+[请求正文去重与压缩（`cmd/dedup` / `EDG2`）](./docs/dedup.md)
+
 [zji-dev 当前状态](./docs/status.md)
 
 ## 快速食用方法
