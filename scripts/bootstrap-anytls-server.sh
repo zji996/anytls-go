@@ -4,6 +4,10 @@ set -euo pipefail
 repo_url="${ANYTLS_REPO_URL:-https://github.com/zji996/anytls-go.git}"
 branch="${ANYTLS_BRANCH:-zji-dev}"
 install_dir="${ANYTLS_SRC_DIR:-/opt/anytls-go}"
+# Keep the default on a Go 1.26+ release so cmd/dedup compiles with
+# cmd/dedup/godebug_go126.go (native Go 1.26 TLS defaults) instead of falling
+# back to go.mod's go 1.24 line; set ANYTLS_GO_VERSION=go1.27.x to build with
+# cmd/dedup/godebug.go for full Go 1.27 TLS parity with Sub2API.
 go_version="${ANYTLS_GO_VERSION:-go1.26.3}"
 
 usage() {
@@ -16,7 +20,7 @@ Environment:
   ANYTLS_REPO_URL     Repository URL. Default: https://github.com/zji996/anytls-go.git
   ANYTLS_BRANCH       Branch to deploy. Default: zji-dev
   ANYTLS_SRC_DIR      Source checkout directory. Default: /opt/anytls-go
-  ANYTLS_GO_VERSION   Go version to install if Go is older than go.mod requires. Default: go1.26.3
+  ANYTLS_GO_VERSION   Go version to install if Go is older than go.mod requires (1.26+ recommended for dedup TLS defaults; 1.27+ matches Sub2API). Default: go1.26.3
 
 Arguments after "--" are passed to install-anytls-server.sh.
 USAGE
@@ -150,6 +154,9 @@ ensure_go() {
     installed_version="$(go env GOVERSION 2>/dev/null | sed 's/^go//' || true)"
     if [[ -n "$installed_version" && "$(printf '%s\n%s\n' "$required_version" "$installed_version" | sort -V | head -n 1)" == "$required_version" ]]; then
       echo "found $(go version), satisfies required Go $required_version"
+      if [[ "$(printf '%s\n%s\n' "1.26.0" "$installed_version" | sort -V | head -n 1)" != "1.26.0" ]]; then
+        echo "notice: installed Go $installed_version is older than Go 1.26; consider upgrading Go (default ${go_version}, or ANYTLS_GO_VERSION=go1.27.x) for newer dedup TLS handshake defaults" >&2
+      fi
       return
     fi
     echo "installed Go ${installed_version:-unknown} is older than required Go $required_version"

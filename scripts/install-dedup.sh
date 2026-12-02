@@ -180,6 +180,51 @@ dedup_remove_created_user() {
   fi
 }
 
+dedup_verify_godebug() {
+  local binary="$1" build_info first_line go_ver go_major go_minor default_godebug non_fips item
+  local -a godebug_items=()
+  build_info="$(go version -m "$binary")" || {
+    echo 'failed to inspect built anytls-dedup binary with go version -m' >&2
+    return 1
+  }
+  first_line="${build_info%%$'\n'*}"
+  go_ver="${first_line##*: }"
+  if [[ "$go_ver" =~ (^|[[:space:]])go([0-9]+)\.([0-9]+) ]]; then
+    go_major="${BASH_REMATCH[2]}"
+    go_minor="${BASH_REMATCH[3]}"
+  else
+    echo "unable to determine Go toolchain version from anytls-dedup build info: ${go_ver:-empty}" >&2
+    return 1
+  fi
+
+  # Go expands //go:debug default=go1.X at build time into DefaultGODEBUG diffs
+  # relative to the toolchain version. Silently falling back to go.mod's go 1.24
+  # on Go 1.25+ emits DefaultGODEBUG containing tlssha1=1 (and pre-1.26 TLS
+  # downgrades), while matching godebug*.go files emit no non-FIPS overrides.
+  default_godebug="$(awk '$1 == "build" && $2 ~ /^DefaultGODEBUG=/ { sub(/^DefaultGODEBUG=/, "", $2); print $2; exit }' <<<"$build_info")"
+  if (( go_major > 1 || (go_major == 1 && go_minor >= 25) )); then
+    if [[ ",$default_godebug," == *",tlssha1=1,"* || ",$default_godebug," == *",tlsmlkem=0,"* || ",$default_godebug," == *",tlssecpmlkem=0,"* ]]; then
+      echo "dedup build error: $binary was built with $go_ver but reverted to Go 1.24 TLS defaults (DefaultGODEBUG=$default_godebug)" >&2
+      return 1
+    fi
+    if (( go_major == 1 && go_minor >= 25 && go_minor <= 27 )) && [[ -n "$default_godebug" ]]; then
+      non_fips=""
+      IFS=',' read -r -a godebug_items <<<"$default_godebug"
+      for item in "${godebug_items[@]}"; do
+        [[ "$item" == fips140=* ]] || non_fips+="${non_fips:+,}$item"
+      done
+      if [[ -n "$non_fips" ]]; then
+        echo "dedup build error: $binary was built with $go_ver with unexpected DefaultGODEBUG=$non_fips (check cmd/dedup/godebug*.go)" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  if (( go_major == 1 && go_minor < 26 )); then
+    echo "dedup: notice: built with $go_ver (Go 1.26+ recommended for newer TLS handshake defaults; Go 1.27+ matches Sub2API)" >&2
+  fi
+}
+
 dedup_build() {
   local stage_dir="$1"
   [[ "$dedup_enabled" == 1 ]] || return 0
@@ -189,7 +234,8 @@ dedup_build() {
     echo 'candidate AnyTLS binary does not support dedup-backend' >&2
     return 1
   fi
-  (cd "$source_root" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$stage_dir/anytls-dedup" ./cmd/dedup)
+  (cd "$source_root" && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$stage_dir/anytls-dedup" ./cmd/dedup) || return 1
+  dedup_verify_godebug "$stage_dir/anytls-dedup"
 }
 
 dedup_write_staged() {
