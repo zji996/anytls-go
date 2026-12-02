@@ -632,3 +632,106 @@ func TestEDG2ConflictRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestDecoderRejectsUnknownFrameVersion(t *testing.T) {
+	c := newEDG2Chain(t, 64<<20)
+	req, _ := http.NewRequest(http.MethodPost, c.decSrv.URL+"/v1/responses", bytes.NewReader([]byte("EDG3-binary-payload")))
+	req.Header.Set(hdrFrame, "3")
+	req.Header.Set(hdrLen, "4096")
+	req.Header.Set(hdrEpoch, c.dec.epoch)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.StatusCode)
+	}
+	if got := resp.Header.Get(hdrMissing); got != "0" {
+		t.Fatalf("%s = %q, want 0", hdrMissing, got)
+	}
+	if got := resp.Header.Get(hdrEpoch); got != c.dec.epoch {
+		t.Fatalf("%s = %q, want %q", hdrEpoch, got, c.dec.epoch)
+	}
+	c.origin.mu.Lock()
+	originCount := len(c.origin.bodies)
+	c.origin.mu.Unlock()
+	if originCount != 0 {
+		t.Fatalf("unknown frame version reached origin %d times, want 0", originCount)
+	}
+
+	// Plain requests (empty X-Edge-Dedup) still pass through and strip all internal headers.
+	plainReq, _ := http.NewRequest(http.MethodPost, c.decSrv.URL+"/v1/responses", bytes.NewReader([]byte("plain-body")))
+	plainReq.Header.Set(hdrLen, "99")
+	plainReq.Header.Set(hdrEpoch, "stray")
+	plainReq.Header.Set(hdrCoding, "zstd")
+	plainResp, err := http.DefaultClient.Do(plainReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, plainResp.Body)
+	plainResp.Body.Close()
+	if plainResp.StatusCode != http.StatusOK {
+		t.Fatalf("plain status = %d, want 200", plainResp.StatusCode)
+	}
+	c.origin.mu.Lock()
+	lastHdr := c.origin.hdrs[len(c.origin.hdrs)-1]
+	c.origin.mu.Unlock()
+	for _, h := range []string{hdrFrame, hdrLen, hdrEpoch, hdrCoding} {
+		if v := lastHdr.Get(h); v != "" {
+			t.Fatalf("plain passthrough leaked internal header %s=%q to origin", h, v)
+		}
+	}
+}
+
+func TestEDG2DowngradesToEDG1OnNewEpochBeforeProbe(t *testing.T) {
+	c := newEDG2Chain(t, 64<<20)
+	if !c.enc.edg2OK.Load() || !c.enc.zstdOK.Load() {
+		t.Fatalf("expected edg2OK=true zstdOK=true after probe, got edg2=%v zstd=%v",
+			c.enc.edg2OK.Load(), c.enc.zstdOK.Load())
+	}
+
+	// Roll back decoder to a fresh legacy EDG1-only instance (new epoch) without
+	// waiting for the next /health probe.
+	legacy := newDecoder(direct(t, c.origSrv.URL), 64<<20, 64<<20)
+	var lastFrameVer atomic.Value
+	c.decSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ver := r.Header.Get(hdrFrame); ver != "" {
+			lastFrameVer.Store(ver)
+			if ver != "1" {
+				http.Error(w, "legacy EDG1 decoder rejects non-1 frame", http.StatusBadRequest)
+				return
+			}
+		}
+		legacy.ServeHTTP(w, r)
+	})
+
+	// A normal business response carries the new epoch; ModifyResponse calls learnEpoch.
+	c.get(t, "/v1/models")
+	if c.enc.edg2OK.Load() || c.enc.zstdOK.Load() {
+		t.Fatalf("new epoch on normal response did not clear capabilities: edg2=%v zstd=%v",
+			c.enc.edg2OK.Load(), c.enc.zstdOK.Load())
+	}
+	if resets := c.enc.snapshot()["resets"].(int64); resets != 1 {
+		t.Fatalf("resets = %d, want 1", resets)
+	}
+
+	// Subsequent POST before /health must safely downgrade to EDG1.
+	body := conversation(1, []string{image(200 << 10)})
+	c.post(t, body)
+	if v, _ := lastFrameVer.Load().(string); v != "1" {
+		t.Fatalf("sent X-Edge-Dedup=%q after epoch change, want 1", v)
+	}
+
+	// Probing a brand-new EDG2 decoder (another new epoch) must NOT wipe the
+	// freshly probed edg2OK/zstdOK flags.
+	upgraded := newDecoder(direct(t, c.origSrv.URL), 64<<20, 64<<20)
+	c.decSrv.Config.Handler = upgraded
+	c.enc.probe(context.Background(), mustURL(t, c.decSrv.URL))
+	if !c.enc.edg2OK.Load() || !c.enc.zstdOK.Load() {
+		t.Fatalf("probe of new EDG2 decoder lost capabilities: edg2=%v zstd=%v",
+			c.enc.edg2OK.Load(), c.enc.zstdOK.Load())
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"strings"
 	"sync/atomic"
@@ -275,5 +276,48 @@ func TestImagePixelRatePreventsFalseShedAfter4K(t *testing.T) {
 	}
 	if shedCalls.Load() != 0 || tight.snapshot()["shed"] != int64(1) {
 		t.Fatalf("expected 1 shed and 0 transcode calls: calls=%d stats=%v", shedCalls.Load(), tight.snapshot())
+	}
+}
+
+func TestImageFailedTranscodeDoesNotInflateRate(t *testing.T) {
+	var calls atomic.Int64
+	s := webpStage(1, 500*time.Millisecond, func(b64 []byte) ([]byte, error) {
+		calls.Add(1)
+		w, _, err := pngHeaderSize(b64)
+		if err == nil && w > 16383 {
+			// Microsecond-scale rejection (like APNG or w > webpMaxSide).
+			return nil, errors.New("width exceeds webp limit")
+		}
+		return bytes.Clone(b64[:len(b64)/2]), nil
+	})
+
+	rateBefore := s.snapshot()["rate_mpix_s"].(float64)
+	// Send several fast-failing 4 MP wide images (20000x200: fits inside 500 ms
+	// at default 10 MP/s so it runs, then fails immediately for w > webpMaxSide).
+	for i := 0; i < 5; i++ {
+		wide := sizedDimensionURL(20000, 200, 100<<10, byte('A'+i))
+		body := conversation(1, []string{wide})
+		if got := s.process(context.Background(), body); !bytes.Equal(got, body) {
+			t.Fatalf("iter %d: failed image should pass through unchanged", i)
+		}
+	}
+	snap := s.snapshot()
+	if snap["failed"] != int64(5) {
+		t.Fatalf("failed = %v, want 5", snap["failed"])
+	}
+	if rateAfter := snap["rate_mpix_s"].(float64); rateAfter != rateBefore {
+		t.Fatalf("failed transcodes changed rate_mpix_s from %v to %v", rateBefore, rateAfter)
+	}
+
+	// Because s.rate stayed at the default (10 MP/s), a 12 MP image under a
+	// 500 ms wait (1.2 s > 500 ms) must still be shed immediately.
+	callsBefore := calls.Load()
+	big12MP := sizedDimensionURL(4000, 3000, 100<<10, 'Z')
+	body12MP := conversation(1, []string{big12MP})
+	if got := s.process(context.Background(), body12MP); !bytes.Equal(got, body12MP) {
+		t.Fatal("12 MP image should still be shed after fast-failing wide images")
+	}
+	if calls.Load() != callsBefore || s.snapshot()["shed"] != int64(1) {
+		t.Fatalf("expected shed=1 without extra transcode call: calls=%d/%d snap=%v", calls.Load(), callsBefore, s.snapshot())
 	}
 }

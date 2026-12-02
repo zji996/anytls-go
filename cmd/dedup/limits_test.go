@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -24,8 +25,9 @@ func heapAfter(fill func()) uint64 {
 	return after.HeapAlloc - before.HeapAlloc
 }
 
-// The flag help promises a decoder cache costs about 1.25x its -cache-mib and
-// an encoder index up to an eighth of its -index-mib.
+// The flag help promises a decoder cache costs about 1.25x its -cache-mib,
+// and an encoder index costs about 1/32 of -index-mib for typical (~8 KiB)
+// chunks while staying under 1/8 (0.125x) even in the all-minChunk worst case.
 func TestCacheMemoryMatchesFlagHelp(t *testing.T) {
 	const capacity = 64 << 20
 	body := append([]byte(image(capacity)), prose(capacity/2)...)
@@ -248,5 +250,88 @@ func TestDecoderInflightWaitsForRelease(t *testing.T) {
 	}
 	if retries := c.enc.snapshot()["retries"].(int64); retries != 1 {
 		t.Fatalf("encoder retries %d, want 1", retries)
+	}
+}
+
+func TestReframeFallsBackToPlainWhenBudgetFull(t *testing.T) {
+	c := newChain(t, 64<<20)
+	images := []string{image(200 << 10), image(200 << 10)}
+	body := conversation(2, images)
+	c.post(t, conversation(1, images))
+
+	// Allow one full request (2*body + requestOverhead) plus small slack, so
+	// once a concurrent share occupies the remaining space after the first
+	// frame releases its wire buffer, reframe cannot reserve len(body)+overhead.
+	c.enc.inflight.limit = 2*int64(len(body)) + requestOverhead + 64<<10
+	c.enc.inflightWait = 30 * time.Millisecond
+
+	fresh := newDecoder(direct(t, c.origSrv.URL), 64<<20, 64<<20)
+	var mu sync.Mutex
+	var blocker *share
+	var sawFrames []string
+	var sentBeforeRetry int64
+	c.decSrv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ver := r.Header.Get(hdrFrame)
+		mu.Lock()
+		sawFrames = append(sawFrames, ver)
+		first := len(sawFrames) == 1
+		mu.Unlock()
+		if first {
+			io.Copy(io.Discard, r.Body)
+			// Wait for releasingBody to shrink held to ~len(body), then fill
+			// enough budget that reframe's len(body)+requestOverhead won't fit.
+			b := c.enc.inflight.takeWithin(r.Context(), int64(len(body))+64<<10, time.Second)
+			if b == nil {
+				t.Errorf("failed to take blocker share (used=%d limit=%d)",
+					c.enc.inflight.used.Load(), c.enc.inflight.limit)
+			}
+			mu.Lock()
+			blocker = b
+			sentBeforeRetry = c.enc.stats.sent.Load()
+			mu.Unlock()
+			w.Header().Set(hdrEpoch, fresh.epoch)
+			w.Header().Set(hdrMissing, "1")
+			w.Header().Set(hdrReset, "1")
+			w.WriteHeader(http.StatusConflict)
+			var bogus digest
+			bogus[0] = 1
+			w.Write(bogus[:])
+			return
+		}
+		fresh.ServeHTTP(w, r)
+	})
+	defer func() {
+		mu.Lock()
+		b := blocker
+		blocker = nil
+		mu.Unlock()
+		if b != nil {
+			b.free()
+		}
+	}()
+
+	c.post(t, body)
+
+	mu.Lock()
+	gotFrames := append([]string(nil), sawFrames...)
+	gotSentBefore := sentBeforeRetry
+	b := blocker
+	blocker = nil
+	mu.Unlock()
+
+	if len(gotFrames) != 2 || gotFrames[0] != "1" || gotFrames[1] != "" {
+		t.Fatalf("decoder saw frame versions %v, want [\"1\", \"\"] (plain fallback)", gotFrames)
+	}
+	if got := c.enc.stats.sent.Load(); got != gotSentBefore {
+		t.Fatalf("reframe allocated/sent %d extra frame bytes despite full budget", got-gotSentBefore)
+	}
+	if resets := c.enc.snapshot()["resets"].(int64); resets != 1 {
+		t.Fatalf("resets = %d, want 1", resets)
+	}
+	if b != nil {
+		b.free()
+	}
+	if used := c.enc.inflight.used.Load(); used != 0 {
+		t.Fatalf("encoder inflight budget leaked %d bytes", used)
 	}
 }

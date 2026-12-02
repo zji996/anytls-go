@@ -214,8 +214,8 @@ func TestDecoderRestartResetsIndex(t *testing.T) {
 	fresh := newDecoder(direct(t, c.origSrv.URL), 64<<20, 64<<20)
 	c.decSrv.Config.Handler = fresh
 	c.post(t, conversation(2, images))
-	if c.enc.snapshot()["resets"].(int64) == 0 {
-		t.Fatal("encoder did not notice the new decoder")
+	if resets := c.enc.snapshot()["resets"].(int64); resets != 1 {
+		t.Fatalf("encoder resets = %d, want 1 after single decoder restart", resets)
 	}
 	c.post(t, conversation(2, images))
 	if fresh.snapshot()["framed"].(int64) == 0 {

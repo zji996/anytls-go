@@ -398,15 +398,18 @@ var errFrame = errors.New("malformed dedup frame")
 // decodeFrame rebuilds an EDG1 body. Literals are cached even when some
 // references are missing, so missing 32-byte hashes can be returned on 409.
 func decodeFrame(frame []byte, want int, cache *lru) (body []byte, missing []digest, err error) {
-	if !bytes.HasPrefix(frame, []byte(frameMagic)) {
+	if want < 0 || !bytes.HasPrefix(frame, []byte(frameMagic)) {
 		return nil, nil, errFrame
 	}
+	maxChunks := want/minChunk + 2
+	maxStream := int64(want) + int64(maxChunks)*int64(1+binary.MaxVarintLen64+len(digest{})) + 64
 	fr := getFlateReader(bytes.NewReader(frame[len(frameMagic):]))
 	defer putFlateReader(fr)
-	r := getBufioReader(fr)
+	r := getBufioReader(io.LimitReader(fr, maxStream))
 	defer putBufioReader(r)
 
 	out := make([]byte, 0, want)
+	var knownBytes, chunksSeen int
 	for {
 		tag, err := r.ReadByte()
 		if err != nil {
@@ -419,9 +422,17 @@ func decodeFrame(frame []byte, want int, cache *lru) (body []byte, missing []dig
 			}
 			return out, missing, nil
 		case 'L':
+			chunksSeen++
+			if chunksSeen > maxChunks {
+				return nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
+			}
 			n, err := binary.ReadUvarint(r)
 			if err != nil || n == 0 || n > maxChunk {
 				return nil, nil, fmt.Errorf("%w: literal length", errFrame)
+			}
+			knownBytes += int(n)
+			if knownBytes > want {
+				return nil, nil, fmt.Errorf("%w: overrun", errFrame)
 			}
 			piece := make([]byte, n)
 			if _, err := io.ReadFull(r, piece); err != nil {
@@ -429,12 +440,13 @@ func decodeFrame(frame []byte, want int, cache *lru) (body []byte, missing []dig
 			}
 			cache.put(sha16(piece), len(piece), piece)
 			if len(missing) == 0 {
-				if len(out)+len(piece) > want {
-					return nil, nil, fmt.Errorf("%w: overrun", errFrame)
-				}
 				out = append(out, piece...)
 			}
 		case 'R':
+			chunksSeen++
+			if chunksSeen > maxChunks {
+				return nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
+			}
 			var sum digest
 			if _, err := io.ReadFull(r, sum[:]); err != nil {
 				return nil, nil, fmt.Errorf("%w: reference", errFrame)
@@ -444,10 +456,11 @@ func decodeFrame(frame []byte, want int, cache *lru) (body []byte, missing []dig
 				missing = append(missing, sum)
 				continue
 			}
+			knownBytes += len(piece)
+			if knownBytes > want {
+				return nil, nil, fmt.Errorf("%w: overrun", errFrame)
+			}
 			if len(missing) == 0 {
-				if len(out)+len(piece) > want {
-					return nil, nil, fmt.Errorf("%w: overrun", errFrame)
-				}
 				out = append(out, piece...)
 			}
 		default:
@@ -547,7 +560,7 @@ func encodeFrame2(body []byte, known, recipes *lru, mode compression, opts edg2O
 					recs = append(recs, edg2Rec{})
 					candMeta = append(candMeta, pendingRecipe{slot: slot, start: segStart, count: segLen})
 					candKeys = append(candKeys, recipeID(keys[segStart:j+1]))
-					candSizes = append(candSizes, segLen*len(digest16{}))
+					candSizes = append(candSizes, recipeEntryBytes+segLen*len(digest16{}))
 					segStart = j + 1
 				}
 			}
@@ -557,7 +570,7 @@ func encodeFrame2(body []byte, known, recipes *lru, mode compression, opts edg2O
 				recs = append(recs, edg2Rec{})
 				candMeta = append(candMeta, pendingRecipe{slot: slot, start: segStart, count: tailLen})
 				candKeys = append(candKeys, recipeID(keys[segStart:runEnd]))
-				candSizes = append(candSizes, tailLen*len(digest16{}))
+				candSizes = append(candSizes, recipeEntryBytes+tailLen*len(digest16{}))
 			} else {
 				for j := segStart; j < runEnd; j++ {
 					recs = append(recs, edg2Rec{tag: 'R', start: j})
@@ -667,9 +680,11 @@ func encodeFrame2(body []byte, known, recipes *lru, mode compression, opts edg2O
 // chunk(s) and the recipe ID are reported and the recipe is evicted so one 409
 // converges cleanly.
 func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body []byte, missingChunks []digest16, missingRecipes []digest16, err error) {
-	if len(frame) < len(frameMagic2)+1 || string(frame[:len(frameMagic2)]) != frameMagic2 {
+	if want < 0 || len(frame) < len(frameMagic2)+1 || string(frame[:len(frameMagic2)]) != frameMagic2 {
 		return nil, nil, nil, errFrame
 	}
+	maxChunks := want/minChunk + 2
+	maxStream := int64(want) + int64(maxChunks)*int64(1+binary.MaxVarintLen64+len(digest{})) + 64
 	payload := frame[len(frameMagic2)+1:]
 	var src io.Reader
 	switch frame[len(frameMagic2)] {
@@ -690,7 +705,7 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 		return nil, nil, nil, fmt.Errorf("%w: compression %d", errFrame, frame[len(frameMagic2)])
 	}
 
-	r := getBufioReader(src)
+	r := getBufioReader(io.LimitReader(src, maxStream))
 	defer putBufioReader(r)
 
 	var seenMissingChunks map[digest16]struct{}
@@ -715,6 +730,7 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 	}
 
 	out := make([]byte, 0, want)
+	var knownBytes, chunksSeen int
 	var rawHashes [maxRecipeChunks * 16]byte
 	for {
 		tag, err := r.ReadByte()
@@ -728,9 +744,17 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 			}
 			return out, missingChunks, missingRecipes, nil
 		case 'L':
+			chunksSeen++
+			if chunksSeen > maxChunks {
+				return nil, nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
+			}
 			n, err := binary.ReadUvarint(r)
 			if err != nil || n == 0 || n > maxChunk {
 				return nil, nil, nil, fmt.Errorf("%w: literal length", errFrame)
+			}
+			knownBytes += int(n)
+			if knownBytes > want {
+				return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
 			}
 			piece := make([]byte, n)
 			if _, err := io.ReadFull(r, piece); err != nil {
@@ -738,12 +762,13 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 			}
 			cache.put(sha16(piece), len(piece), piece)
 			if len(missingChunks) == 0 && len(missingRecipes) == 0 {
-				if len(out)+len(piece) > want {
-					return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
-				}
 				out = append(out, piece...)
 			}
 		case 'R':
+			chunksSeen++
+			if chunksSeen > maxChunks {
+				return nil, nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
+			}
 			var key digest16
 			if _, err := io.ReadFull(r, key[:]); err != nil {
 				return nil, nil, nil, fmt.Errorf("%w: reference", errFrame)
@@ -753,16 +778,21 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 				addMissingChunk(key)
 				continue
 			}
+			knownBytes += len(piece)
+			if knownBytes > want {
+				return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
+			}
 			if len(missingChunks) == 0 && len(missingRecipes) == 0 {
-				if len(out)+len(piece) > want {
-					return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
-				}
 				out = append(out, piece...)
 			}
 		case 'D':
 			k, err := binary.ReadUvarint(r)
 			if err != nil || k == 0 || k > maxRecipeChunks {
 				return nil, nil, nil, fmt.Errorf("%w: recipe count", errFrame)
+			}
+			chunksSeen += int(k)
+			if chunksSeen > maxChunks {
+				return nil, nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
 			}
 			need := int(k) * len(digest16{})
 			if _, err := io.ReadFull(r, rawHashes[:need]); err != nil {
@@ -782,10 +812,11 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 					addMissingChunk(h)
 					continue
 				}
+				knownBytes += len(piece)
+				if knownBytes > want {
+					return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
+				}
 				if len(missingChunks) == 0 && len(missingRecipes) == 0 {
-					if len(out)+len(piece) > want {
-						return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
-					}
 					out = append(out, piece...)
 				}
 			}
@@ -800,8 +831,16 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 				hashes, ok = recipes.get(rid)
 			}
 			if !ok {
+				chunksSeen++
+				if chunksSeen > maxChunks {
+					return nil, nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
+				}
 				addMissingRecipe(rid)
 				continue
+			}
+			chunksSeen += len(hashes)
+			if chunksSeen > maxChunks {
+				return nil, nil, nil, fmt.Errorf("%w: too many chunks", errFrame)
 			}
 			chunkMissing := false
 			for _, h := range hashes {
@@ -811,10 +850,11 @@ func decodeFrame2(frame []byte, want int, cache *lru, recipes *recipeLRU) (body 
 					addMissingChunk(h)
 					continue
 				}
+				knownBytes += len(piece)
+				if knownBytes > want {
+					return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
+				}
 				if len(missingChunks) == 0 && len(missingRecipes) == 0 {
-					if len(out)+len(piece) > want {
-						return nil, nil, nil, fmt.Errorf("%w: overrun", errFrame)
-					}
 					out = append(out, piece...)
 				}
 			}

@@ -95,7 +95,7 @@ func runFront(args []string) {
 	inflightMiB := fs.Int64("inflight-mib", 128, "memory for requests being deduplicated, 2x body + 2 MiB each; others pass through")
 	inflightWait := fs.Duration("inflight-wait", 3*time.Second, "how long a request may wait for -inflight-mib before it passes through")
 	maxConns := fs.Int("max-conns", 256, "open proxy connections; more are refused (0 = no limit)")
-	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64; GOMEMLIMIT overrides)")
+	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + recipes + inflight + 64; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the front before the proxy (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
 	zstdWindowKiB := fs.Int("zstd-window-kib", frontEDG2Window>>10, "EDG2 zstd window size in KiB (power of two, 1..4096)")
@@ -111,7 +111,7 @@ func runFront(args []string) {
 		log.Fatal("-via and -ca-dir are required")
 	}
 	if *memoryMiB == 0 {
-		*memoryMiB = *indexMiB/32 + *inflightMiB + 64
+		*memoryMiB = *indexMiB/32 + defaultRecipeBytes>>20 + *inflightMiB + 64
 	}
 	setMemoryLimit(*memoryMiB)
 	preferOOMKill(*oomScore)

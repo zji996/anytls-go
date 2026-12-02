@@ -500,20 +500,25 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func (e *encoder) learnEpoch(epoch string) {
+func (e *encoder) learnEpoch(epoch string) (reset bool) {
 	if epoch == "" {
-		return
+		return false
 	}
 	if e.epoch.Swap(epoch) == "" {
 		log.Printf("decoder %s answering; framing on", epoch)
 	}
 	if old := e.lastEpoch.Swap(epoch); old != "" && old != epoch {
-		// A different decoder instance: its cache and recipes are empty.
+		// A different decoder instance: its cache and recipes are empty, and
+		// it may not support EDG2 or zstd until /health confirms them.
 		e.known.reset()
 		e.recipes.reset()
+		e.edg2OK.Store(false)
+		e.zstdOK.Store(false)
 		e.stats.resets.Add(1)
 		log.Printf("decoder epoch %s -> %s; index reset", old, epoch)
+		return true
 	}
+	return false
 }
 
 func (e *encoder) healthy() bool { return e.epoch.Load().(string) != "" }
@@ -544,11 +549,11 @@ func (e *encoder) probe(ctx context.Context, decoder *url.URL) {
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if epoch := resp.Header.Get(hdrEpoch); resp.StatusCode == http.StatusNoContent && epoch != "" {
+		e.learnEpoch(epoch)
 		e.offerH2(resp.Header.Get(hdrH2C) == "1")
 		e.zstdOK.Store(offersCoding(resp.Header.Get(hdrCodings), codingZstd))
 		e.edg2OK.Store(offersCoding(resp.Header.Get(hdrFrames), frameV2))
 		e.learnDomains(resp.Header)
-		e.learnEpoch(epoch)
 		return
 	}
 	e.offerH2(false)
@@ -953,8 +958,8 @@ func (e *encoder) send(base http.RoundTripper, req *http.Request, framed *framed
 	framed.settle(readByDecoder)
 	hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	e.applyConflict(resp, hashes, readByDecoder, framed.edg2)
-	e.learnEpoch(resp.Header.Get(hdrEpoch))
+	resetByEpoch := e.learnEpoch(resp.Header.Get(hdrEpoch))
+	e.applyConflict(resp, hashes, readByDecoder, framed.edg2, resetByEpoch)
 	e.stats.retries.Add(1)
 	if !readByDecoder {
 		return e.resend(base, req, framed)
@@ -962,31 +967,36 @@ func (e *encoder) send(base http.RoundTripper, req *http.Request, framed *framed
 	return e.reframe(base, req, framed)
 }
 
-func (e *encoder) applyConflict(resp *http.Response, hashes []byte, readByDecoder, edg2 bool) {
+func (e *encoder) applyConflict(resp *http.Response, hashes []byte, readByDecoder, edg2, resetByEpoch bool) {
 	if resp.Header.Get(hdrReset) != "" {
-		e.known.reset()
-		e.recipes.reset()
-		e.stats.resets.Add(1)
-	} else if readByDecoder {
-		if edg2 {
-			const entrySize = 1 + len(digest16{})
-			for i := 0; i+entrySize <= len(hashes); i += entrySize {
-				var key digest16
-				copy(key[:], hashes[i+1:])
-				switch hashes[i] {
-				case 'C':
-					e.known.remove(key)
-				case 'M':
-					e.recipes.remove(key)
-				}
+		if !resetByEpoch {
+			e.known.reset()
+			e.recipes.reset()
+			e.stats.resets.Add(1)
+		}
+		return
+	}
+	if !readByDecoder {
+		return
+	}
+	if edg2 {
+		const entrySize = 1 + len(digest16{})
+		for i := 0; i+entrySize <= len(hashes); i += entrySize {
+			var key digest16
+			copy(key[:], hashes[i+1:])
+			switch hashes[i] {
+			case 'C':
+				e.known.remove(key)
+			case 'M':
+				e.recipes.remove(key)
 			}
-			return
 		}
-		for i := 0; i+len(digest{}) <= len(hashes); i += len(digest{}) {
-			var d digest
-			copy(d[:], hashes[i:])
-			e.known.remove(digestKey(d))
-		}
+		return
+	}
+	for i := 0; i+len(digest{}) <= len(hashes); i += len(digest{}) {
+		var d digest
+		copy(d[:], hashes[i:])
+		e.known.remove(digestKey(d))
 	}
 }
 
@@ -998,13 +1008,20 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 	if epoch == "" || framed.body == nil {
 		return e.resend(base, req, framed)
 	}
+	retryHeld := e.inflight.takeWithin(req.Context(), int64(len(framed.body))+requestOverhead, e.inflightWait)
+	if retryHeld == nil {
+		return e.resend(base, req, framed)
+	}
+	defer retryHeld.free()
 	useEDG2 := e.edg2OK.Load()
 	res, err := e.encode(framed.body, useEDG2)
 	if err != nil {
 		e.known.settle(res.litHashes, false)
 		e.recipes.settle(res.recipeHashes, false)
+		retryHeld.free()
 		return e.resend(base, req, framed)
 	}
+	retryHeld.shrink(int64(len(res.frame)))
 	var settled sync.Once
 	settle := func(read bool) {
 		settled.Do(func() {
@@ -1019,7 +1036,7 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 		framed.host.sentBytes.Add(int64(len(res.frame)))
 	}
 	retryReq := req.Clone(req.Context())
-	retryReq.Body = &releasingBody{b: res.frame}
+	retryReq.Body = &releasingBody{b: res.frame, done: retryHeld.free}
 	retryReq.ContentLength = int64(len(res.frame))
 	retryReq.GetBody = nil
 	if framed.coding != "" {
@@ -1035,6 +1052,7 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 			e.pause("decoder request", err)
 		}
 		settle(false)
+		retryHeld.free()
 		if e.origin != nil && req.Context().Err() == nil {
 			if direct, perr := plainCopy(req, framed); perr == nil {
 				e.stats.fallbacks.Add(1)
@@ -1046,6 +1064,7 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 	}
 	if resp.Header.Get(hdrEpoch) == "" {
 		settle(false)
+		retryHeld.free()
 		return e.misdelivered(base, req, framed, resp)
 	}
 	if resp.StatusCode == http.StatusConflict && resp.Header.Get(hdrMissing) != "" {
@@ -1053,9 +1072,10 @@ func (e *encoder) reframe(base http.RoundTripper, req *http.Request, framed *fra
 		settle(readByDecoder)
 		hashes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		e.applyConflict(resp, hashes, readByDecoder, useEDG2)
-		e.learnEpoch(resp.Header.Get(hdrEpoch))
+		resetByEpoch := e.learnEpoch(resp.Header.Get(hdrEpoch))
+		e.applyConflict(resp, hashes, readByDecoder, useEDG2, resetByEpoch)
 		e.stats.retries.Add(1)
+		retryHeld.free()
 		return e.resend(base, req, framed)
 	}
 	settle(true)
@@ -1317,13 +1337,21 @@ func (d *decoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), serviceCtxKey{}, service))
 	}
 	frameVer := r.Header.Get(hdrFrame)
-	if frameVer != "1" && frameVer != "2" {
+	if frameVer == "" {
 		d.stats.plain.Add(1)
 		hs := d.byHost.get(r.Host)
 		hs.plain.Add(1)
 		wrapPlainBody(r, &d.stats.plainBytes, nil, &hs.plainBytes)
-		r.Header.Del(hdrCoding)
+		for _, h := range []string{hdrFrame, hdrLen, hdrEpoch, hdrCoding} {
+			r.Header.Del(h)
+		}
 		d.forward(w, r)
+		return
+	}
+	if frameVer != "1" && frameVer != "2" {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set(hdrMissing, "0")
+		w.WriteHeader(http.StatusConflict)
 		return
 	}
 	want, err := strconv.Atoi(r.Header.Get(hdrLen))

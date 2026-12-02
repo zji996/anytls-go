@@ -39,7 +39,7 @@ func runEncode(args []string) {
 	maxBodyMiB := fs.Int64("max-body-mib", 64, "largest body that is deduplicated; larger ones pass through")
 	inflightMiB := fs.Int64("inflight-mib", 256, "memory for requests being deduplicated, 2x body + 2 MiB each; others pass through")
 	inflightWait := fs.Duration("inflight-wait", 3*time.Second, "how long a request may wait for -inflight-mib before it passes through")
-	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + inflight + 64 + image budgets; GOMEMLIMIT overrides)")
+	memoryMiB := fs.Int64("memory-mib", 0, "Go soft memory limit (0 = index/32 + recipes + inflight + 64 + image budgets; GOMEMLIMIT overrides)")
 	oomScore := fs.Int("oom-score-adj", 500, "raise oom_score_adj to this so the kernel kills the encoder before the proxies (0 = leave)")
 	compressFlag := fs.String("compress", "auto", "CPU for content the decoder lacks: auto, huffman (cheaper) or off (cache only)")
 	zstdWindowKiB := fs.Int("zstd-window-kib", encodeEDG2Window>>10, "EDG2 zstd window size in KiB (power of two, 1..4096)")
@@ -72,11 +72,11 @@ func runEncode(args []string) {
 		log.Fatal(err)
 	}
 	if *memoryMiB == 0 {
-		*memoryMiB = *indexMiB/32 + *inflightMiB + 64
+		*memoryMiB = *indexMiB/32 + defaultRecipeBytes>>20 + *inflightMiB + 64
 		if images != nil {
-			// Native, -index-mib 896, webp: 780 MiB Go
-			// (28+256+64+64+240+128) and at most 144 MiB in libwebp,
-			// 924 MiB in all, under the encoders' MemoryMax=1500M.
+			// Native, -index-mib 896, webp: 788 MiB Go
+			// (28+8+256+64+64+240+128) and at most 144 MiB in libwebp,
+			// 932 MiB in all, under the encoders' MemoryMax=1500M.
 			*memoryMiB += imageQueueMiB + imageDecodeGoMiB
 			if images.mode == imagesWebp {
 				*memoryMiB += imageCacheMiB

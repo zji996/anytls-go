@@ -463,11 +463,11 @@ func (s *imageStage) work() {
 		if !s.decodeBudget.acquire(estimate, job.done) {
 			continue
 		}
-		r := s.measure(job.b64)
+		r, ok := s.measure(job.b64)
 		s.decodeBudget.release(estimate)
 		took := time.Since(began)
 		s.mu.Lock()
-		if took > 0 {
+		if ok && took > 0 {
 			const weight = 0.2
 			s.rate = (1-weight)*s.rate + weight*float64(job.pixels)/took.Seconds()
 		}
@@ -481,8 +481,9 @@ func (s *imageStage) work() {
 }
 
 // measure transcodes one payload and returns what a request carries for it:
-// the WebP, or the original when that is not worth it.
-func (s *imageStage) measure(b64 []byte) imageResult {
+// the WebP, or the original when that is not worth it, and whether transcoding
+// succeeded.
+func (s *imageStage) measure(b64 []byte) (imageResult, bool) {
 	start := time.Now()
 	out, err := s.transcode(b64)
 	s.stats.nanos.Add(int64(time.Since(start)))
@@ -501,7 +502,7 @@ func (s *imageStage) measure(b64 []byte) imageResult {
 	s.stats.distinct.Add(1)
 	s.stats.distinctBytes.Add(int64(len(b64)))
 	s.stats.distinctWebp.Add(int64(r.size))
-	return r
+	return r, err == nil
 }
 
 func (s *imageStage) snapshot() map[string]any {

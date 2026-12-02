@@ -27,8 +27,12 @@ const (
 )
 
 // defaultRecipeBytes caps the recipe LRU on both encoder and decoder. At ~32
-// chunks (~512 B) per recipe, 8 MiB covers roughly 5 GiB of chunk history.
-const defaultRecipeBytes = 8 << 20
+// chunks (~512 B + 128 B entry overhead) per recipe, 8 MiB covers roughly 4 GiB
+// of chunk history.
+const (
+	defaultRecipeBytes = 8 << 20
+	recipeEntryBytes   = 128 // recipeEntry/lruEntry struct, list.Element, map slot
+)
 
 // lru is a byte-bounded LRU keyed by 128-bit truncated SHA-256 digests. The
 // encoder keeps sizes only (value nil); the decoder keeps the chunk bytes.
@@ -225,7 +229,7 @@ func (c *recipeLRU) put(key digest16, hashes []digest16) {
 	}
 	entry := &recipeEntry{
 		key:    key,
-		size:   int64(len(hashes) * len(digest16{})),
+		size:   int64(recipeEntryBytes + len(hashes)*len(digest16{})),
 		hashes: hashes,
 	}
 	c.items[key] = c.order.PushFront(entry)

@@ -3,7 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -533,5 +535,191 @@ func TestParseCompression(t *testing.T) {
 	}
 	if _, err := parseCompression("best"); err == nil {
 		t.Fatal(fmt.Errorf("accepted an unknown mode"))
+	}
+}
+
+func TestDecodeRejectsOverrunAfterMissing(t *testing.T) {
+	const want = 4096 // maxChunks = 4096/2048 + 2 = 4
+
+	buildEDG1 := func(t *testing.T, write func(*bytes.Buffer)) []byte {
+		t.Helper()
+		var raw bytes.Buffer
+		write(&raw)
+		var out bytes.Buffer
+		out.WriteString(frameMagic)
+		zw, err := flate.NewWriter(&out, flate.BestSpeed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := zw.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+
+	buildEDG2 := func(t *testing.T, write func(*bytes.Buffer)) []byte {
+		t.Helper()
+		var raw bytes.Buffer
+		write(&raw)
+		var out bytes.Buffer
+		out.WriteString(frameMagic2)
+		out.WriteByte(edg2CompZstd)
+		enc, err := zstd.NewWriter(&out, zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(frontEDG2Window))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := enc.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+
+	writeLit := func(b *bytes.Buffer, n int) {
+		var tmp [binary.MaxVarintLen64]byte
+		b.WriteByte('L')
+		b.Write(tmp[:binary.PutUvarint(tmp[:], uint64(n))])
+		b.Write(make([]byte, n))
+	}
+
+	t.Run("edg1/missing_then_many_R", func(t *testing.T) {
+		frame := buildEDG1(t, func(b *bytes.Buffer) {
+			for i := 0; i < 1000; i++ {
+				var d digest
+				binary.LittleEndian.PutUint64(d[:8], uint64(i+1))
+				b.WriteByte('R')
+				b.Write(d[:])
+			}
+			b.WriteByte('E')
+		})
+		_, _, err := decodeFrame(frame, want, newLRU(64<<20))
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for excess R after missing, got %v", err)
+		}
+	})
+
+	t.Run("edg1/missing_then_overrun_L", func(t *testing.T) {
+		frame := buildEDG1(t, func(b *bytes.Buffer) {
+			var missing digest
+			missing[0] = 0xAA
+			b.WriteByte('R')
+			b.Write(missing[:])
+			writeLit(b, want+1) // single literal exceeds want even with chunksSeen=2 <= maxChunks
+			b.WriteByte('E')
+		})
+		cache := newLRU(64 << 20)
+		_, _, err := decodeFrame(frame, want, cache)
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for overrun L after missing, got %v", err)
+		}
+		if entries, _ := cache.stats(); entries != 0 {
+			t.Fatalf("overrun literal polluted cache with %d entries", entries)
+		}
+	})
+
+	t.Run("edg2/missing_then_many_R", func(t *testing.T) {
+		frame := buildEDG2(t, func(b *bytes.Buffer) {
+			for i := 0; i < 1000; i++ {
+				var k digest16
+				binary.LittleEndian.PutUint64(k[:8], uint64(i+1))
+				b.WriteByte('R')
+				b.Write(k[:])
+			}
+			b.WriteByte('E')
+		})
+		_, _, _, err := decodeFrame2(frame, want, newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for excess R after missing, got %v", err)
+		}
+	})
+
+	t.Run("edg2/missing_then_overrun_L", func(t *testing.T) {
+		frame := buildEDG2(t, func(b *bytes.Buffer) {
+			var missing digest16
+			missing[0] = 0xBB
+			b.WriteByte('R')
+			b.Write(missing[:])
+			writeLit(b, want+1)
+			b.WriteByte('E')
+		})
+		cache := newLRU(64 << 20)
+		_, _, _, err := decodeFrame2(frame, want, cache, newRecipeLRU(defaultRecipeBytes))
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for overrun L after missing, got %v", err)
+		}
+		if entries, _ := cache.stats(); entries != 0 {
+			t.Fatalf("overrun literal polluted cache with %d entries", entries)
+		}
+	})
+
+	t.Run("edg2/missing_then_overrun_cached_R", func(t *testing.T) {
+		cache := newLRU(64 << 20)
+		big := make([]byte, want+1)
+		bigKey := sha16(big)
+		cache.put(bigKey, len(big), big)
+
+		frame := buildEDG2(t, func(b *bytes.Buffer) {
+			var missing digest16
+			missing[0] = 0xCC
+			b.WriteByte('R')
+			b.Write(missing[:])
+			b.WriteByte('R')
+			b.Write(bigKey[:])
+			b.WriteByte('E')
+		})
+		_, _, _, err := decodeFrame2(frame, want, cache, newRecipeLRU(defaultRecipeBytes))
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for cached R overrun after missing, got %v", err)
+		}
+	})
+
+	t.Run("edg2/missing_then_overrun_D", func(t *testing.T) {
+		frame := buildEDG2(t, func(b *bytes.Buffer) {
+			var missing digest16
+			missing[0] = 0xDD
+			b.WriteByte('R')
+			b.Write(missing[:])
+			// chunksSeen becomes 1 + 4 = 5 > maxChunks (4).
+			var tmp [binary.MaxVarintLen64]byte
+			b.WriteByte('D')
+			b.Write(tmp[:binary.PutUvarint(tmp[:], 4)])
+			for i := 0; i < 4; i++ {
+				var k digest16
+				k[0] = byte(i + 1)
+				b.Write(k[:])
+			}
+			b.WriteByte('E')
+		})
+		_, _, _, err := decodeFrame2(frame, want, newLRU(64<<20), newRecipeLRU(defaultRecipeBytes))
+		if !errors.Is(err, errFrame) {
+			t.Fatalf("expected errFrame for excess D chunks after missing, got %v", err)
+		}
+	})
+
+	t.Run("want_zero_safe", func(t *testing.T) {
+		f1 := buildEDG1(t, func(b *bytes.Buffer) { b.WriteByte('E') })
+		if got, missing, err := decodeFrame(f1, 0, newLRU(64<<20)); err != nil || len(got) != 0 || len(missing) != 0 {
+			t.Fatalf("edg1 want=0 empty: got=%d missing=%d err=%v", len(got), len(missing), err)
+		}
+		f2 := buildEDG2(t, func(b *bytes.Buffer) { b.WriteByte('E') })
+		if got, mc, mr, err := decodeFrame2(f2, 0, newLRU(64<<20), newRecipeLRU(defaultRecipeBytes)); err != nil || len(got) != 0 || len(mc) != 0 || len(mr) != 0 {
+			t.Fatalf("edg2 want=0 empty: got=%d mc=%d mr=%d err=%v", len(got), len(mc), len(mr), err)
+		}
+	})
+}
+
+func TestRecipeLRUEntryOverhead(t *testing.T) {
+	r := newRecipeLRU(1024)
+	h := []digest16{{1}}
+	r.put(digest16{9}, h)
+	entries, used := r.stats()
+	wantUsed := int64(recipeEntryBytes + len(h)*len(digest16{}))
+	if entries != 1 || used != wantUsed {
+		t.Fatalf("recipeLRU stats = (%d, %d), want (1, %d)", entries, used, wantUsed)
 	}
 }
